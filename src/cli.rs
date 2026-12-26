@@ -315,8 +315,8 @@ fn print_ssd_disclaimer() {
 │  Wear-leveling may remap the physical pages behind a file you shred:        │
 │  • Over-provisioning reserves areas the OS never addresses.                 │
 │  • TRIM/GC may already have invalidated the underlying pages.               │
-│  For SSDs, combine with BitLocker (crypto-erase via key destruction) or     │
-│  an ATA/NVMe SANITIZE command for full assurance. Free-space wipes also     │
+│  For SSDs, combine with BitLocker (crypto-erase via key destruction), or    │
+│  use the sanitize command (NVMe) for full assurance. Free-space wipes       │
 │  depend on the filesystem not reporting compressed/sparse regions.          │
 └─────────────────────────────────────────────────────────────────────────────┘"#
     );

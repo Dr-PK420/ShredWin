@@ -491,8 +491,8 @@ fn start_shred(st: &mut State) {
     let method = selected_method(st);
     let question = format!(
         "Shred {n} file{} permanently?\n\nMethod: {}\n\nSSD/NVMe wear-leveling may remap the \
-         physical pages behind a shredded file; for flash, combine with BitLocker or an \
-         ATA/NVMe SANITIZE command for full assurance.",
+         physical pages behind a shredded file. For flash, combine with BitLocker, or use the \
+         Sanitize button to firmware-erase the whole drive (NVMe only) for full assurance.",
         if n == 1 { "" } else { "s" },
         method.label(),
     );
