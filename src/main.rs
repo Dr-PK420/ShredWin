@@ -7,8 +7,8 @@
 //!     terminal behind and the native Win32 GUI opens.
 //!
 //! Mode selection: any subcommand (shred / shred-bin / wipe-free / sanitize / encrypt /
-//! decrypt / crypto-erase / install / uninstall), `--cli`, `--help`, `-V`, or a flag-style
-//! `--shred` / `--wipe-free` run headless; anything else opens the GUI.
+//! decrypt / crypto-erase / bundle / unbundle / install / uninstall), `--cli`, `--help`,
+//! `-V`, or a flag-style `--shred` / `--wipe-free` run headless; anything else opens the GUI.
 
 #![windows_subsystem = "windows"]
 

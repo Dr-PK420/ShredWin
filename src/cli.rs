@@ -48,6 +48,8 @@ pub fn detect_cli(args: &[OsString]) -> bool {
                 | "encrypt"
                 | "decrypt"
                 | "crypto-erase"
+                | "bundle"
+                | "unbundle"
                 | "install-context-menu"
                 | "install"
                 | "uninstall-context-menu"
