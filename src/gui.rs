@@ -120,6 +120,8 @@ const IDC_DECRYPT: i32 = 117;
 const IDC_CRYPTO_ERASE: i32 = 118;
 const IDC_ECO: i32 = 119;
 const IDC_SAVE_REPORT: i32 = 120;
+const IDC_BUNDLE: i32 = 121;
+const IDC_UNBUNDLE: i32 = 122;
 const IDT_TIMER: usize = 1;
 const IDT_RAM_TIMER: usize = 2;
 const IDI_ICON: i32 = 101; // winres IDI_ICON1
@@ -1252,6 +1254,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
                         | IDC_ENCRYPT
                         | IDC_DECRYPT
                         | IDC_CRYPTO_ERASE
+                        | IDC_BUNDLE
+                        | IDC_UNBUNDLE
                 )
             {
                 if let Some(st) = st {
@@ -1307,6 +1311,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
                     }
                     IDC_CRYPTO_ERASE => {
                         gui_crypto_erase(st);
+                        handled = true;
+                    }
+                    IDC_BUNDLE => {
+                        gui_bundle(st);
+                        handled = true;
+                    }
+                    IDC_UNBUNDLE => {
+                        gui_unbundle(st);
                         handled = true;
                     }
                     IDC_SAVE_REPORT => {
@@ -1526,12 +1538,12 @@ pub fn run(paths: &[PathBuf]) {
         };
         RegisterClassExW(&wc);
 
-        // Client area 560 x 552 (two button rows + eco checkbox).
+        // Client area 560 x 598 (button rows + eco checkbox + Save Report).
         let mut wr = RECT {
             left: 0,
             top: 0,
             right: 560,
-            bottom: 552,
+            bottom: 598,
         };
         let base_style = WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX;
         AdjustWindowRectEx(&mut wr, base_style, 0, WS_EX_WINDOWEDGE);
@@ -1739,6 +1751,8 @@ pub fn run(paths: &[PathBuf]) {
         button("Encrypt…", IDC_ENCRYPT, 12, 478, 168, 38);
         button("Decrypt…", IDC_DECRYPT, 188, 478, 168, 38);
         button("Crypto-erase…", IDC_CRYPTO_ERASE, 364, 478, 184, 38);
+        button("Bundle…", IDC_BUNDLE, 12, 520, 168, 38);
+        button("Unbundle…", IDC_UNBUNDLE, 188, 520, 168, 38);
 
         // Eco / Low-CPU mode checkbox (themed via the v6 manifest; colored
         // by WM_CTLCOLORBTN in the window proc). Width leaves room for the
@@ -1750,7 +1764,7 @@ pub fn run(paths: &[PathBuf]) {
             eco_text.as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
             12,
-            520,
+            566,
             236,
             22,
             hwnd,
@@ -1761,7 +1775,7 @@ pub fn run(paths: &[PathBuf]) {
         if saved_eco == Some(true) {
             SendMessageW(s.eco, BM_CHECK, 0, 0);
         }
-        button("Save Report…", IDC_SAVE_REPORT, 400, 520, 148, 22);
+        button("Save Report…", IDC_SAVE_REPORT, 400, 566, 148, 22);
 
         // font pass
         for id in [
@@ -1777,6 +1791,8 @@ pub fn run(paths: &[PathBuf]) {
             IDC_ENCRYPT,
             IDC_DECRYPT,
             IDC_CRYPTO_ERASE,
+            IDC_BUNDLE,
+            IDC_UNBUNDLE,
             IDC_ECO,
             IDC_SAVE_REPORT,
         ] {
@@ -2577,6 +2593,142 @@ unsafe fn gui_crypto_erase(st: &mut State) {
         format!("{summary}\n\n{}", errors.join("\n"))
     };
     show_crypto_result(st.hwnd, "Crypto-erase", &msg, errors.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Bundle / Unbundle — pack the listed files & folders into one encrypted
+// .swarc archive, or extract .swarc bundles into a chosen folder.
+// ---------------------------------------------------------------------------
+
+unsafe fn choose_folder(parent: HWND, title: &str) -> Option<PathBuf> {
+    let t = to_wide(title);
+    let mut bi: BROWSEINFOW = std::mem::zeroed();
+    bi.hwndOwner = parent;
+    bi.lpszTitle = t.as_ptr();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_STATUSTEXT;
+    let pidl = SHBrowseForFolderW(&bi);
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path_buf = [0u16; 1024];
+    let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) != FALSE;
+    CoTaskMemFree(pidl as *const c_void);
+    if !ok {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&path_buf);
+    if path.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(path))
+}
+
+unsafe fn gui_bundle(st: &mut State) {
+    if st.files.is_empty() {
+        set_status(st, "Add files or folders first.");
+        return;
+    }
+    let out = crate::crypto::bundle_output_path(&st.files[0]);
+    let pw = match ask_passphrase(
+        st.hwnd,
+        "Bundle Files",
+        &format!(
+            "Pack {} item(s) into one encrypted .swarc bundle.\n\
+             Output: {}\n\n\
+             The originals are kept. There is NO recovery — if the\n\
+             passphrase is lost, the bundle is gone.",
+            st.files.len(),
+            out.display()
+        ),
+        true,
+    ) {
+        Some(p) => p,
+        None => return,
+    };
+    CRYPTO_BUSY.store(true, Ordering::Relaxed);
+    set_status(st, "Bundling…");
+    set_progress(st, 0, 0);
+    pump_messages();
+    let result = crate::crypto::bundle_encrypt(&st.files, &out, &pw);
+    CRYPTO_BUSY.store(false, Ordering::Relaxed);
+    match result {
+        Ok(()) => {
+            set_status(st, &format!("Bundled into {}", out.display()));
+            show_crypto_result(
+                st.hwnd,
+                "Bundle",
+                &format!("Bundle created:\n{}", out.display()),
+                true,
+            );
+        }
+        Err(e) => {
+            set_status(st, &format!("Bundle failed: {e}"));
+            show_crypto_result(st.hwnd, "Bundle", &format!("Bundle failed:\n{e}"), false);
+        }
+    }
+}
+
+unsafe fn gui_unbundle(st: &mut State) {
+    let mut bundles: Vec<PathBuf> = Vec::new();
+    for f in &st.files {
+        if crate::crypto::is_bundle(f) {
+            bundles.push(f.clone());
+        }
+    }
+    if bundles.is_empty() {
+        set_status(st, "Add .swarc bundle files first.");
+        return;
+    }
+    let pw = match ask_passphrase(
+        st.hwnd,
+        "Unbundle",
+        "Enter the passphrase for the bundle(s).\n\
+         Files are extracted into the folder you choose.",
+        false,
+    ) {
+        Some(p) => p,
+        None => return,
+    };
+    let dest = match choose_folder(st.hwnd, "Select a folder to extract into") {
+        Some(d) => d,
+        None => return,
+    };
+    CRYPTO_BUSY.store(true, Ordering::Relaxed);
+    let n = bundles.len();
+    let mut extracted = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for (i, b) in bundles.iter().enumerate() {
+        set_status(
+            st,
+            &format!("Unbundling {} / {} — {}", i + 1, n, file_label(b)),
+        );
+        set_progress(st, i as i32, n as i32);
+        pump_messages();
+        match crate::crypto::bundle_decrypt(b, &pw, &dest) {
+            Ok(cnt) => extracted += cnt,
+            Err(e) => errors.push(format!("{}: {e}", file_label(b))),
+        }
+    }
+    CRYPTO_BUSY.store(false, Ordering::Relaxed);
+    set_progress(st, n as i32, n as i32);
+    let summary = if errors.is_empty() {
+        format!(
+            "Done — extracted {extracted} file(s) into {}",
+            dest.display()
+        )
+    } else {
+        format!(
+            "Done — {extracted} file(s) extracted, {} bundle(s) failed",
+            errors.len()
+        )
+    };
+    set_status(st, &summary);
+    let msg = if errors.is_empty() {
+        summary
+    } else {
+        format!("{summary}\n\n{}", errors.join("\n"))
+    };
+    show_crypto_result(st.hwnd, "Unbundle", &msg, errors.is_empty());
 }
 
 // ---------------------------------------------------------------------------

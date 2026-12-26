@@ -93,6 +93,10 @@ enum Cmd {
     Encrypt,
     Decrypt,
     CryptoErase,
+    /// Pack files/folders into one encrypted .swarc bundle.
+    Bundle,
+    /// Extract .swarc bundles into a folder.
+    Unbundle,
     InstallMenu,
     UninstallMenu,
     Help,
@@ -183,6 +187,8 @@ fn parse(args: &[OsString]) -> Parsed {
                 "encrypt" | "--encrypt" => p.cmd = Cmd::Encrypt,
                 "decrypt" | "--decrypt" => p.cmd = Cmd::Decrypt,
                 "crypto-erase" | "--crypto-erase" => p.cmd = Cmd::CryptoErase,
+                "bundle" | "--bundle" => p.cmd = Cmd::Bundle,
+                "unbundle" | "--unbundle" => p.cmd = Cmd::Unbundle,
                 "install-context-menu" | "install" | "--install-menu" => p.cmd = Cmd::InstallMenu,
                 "uninstall-context-menu" | "uninstall" | "--uninstall-menu" => {
                     p.cmd = Cmd::UninstallMenu
@@ -254,6 +260,8 @@ fn parse(args: &[OsString]) -> Parsed {
                         | "encrypt"
                         | "decrypt"
                         | "crypto-erase"
+                        | "bundle"
+                        | "unbundle"
                         | "install-context-menu"
                         | "install"
                         | "uninstall-context-menu"
@@ -270,6 +278,8 @@ fn parse(args: &[OsString]) -> Parsed {
                     "encrypt" => Cmd::Encrypt,
                     "decrypt" => Cmd::Decrypt,
                     "crypto-erase" => Cmd::CryptoErase,
+                    "bundle" => Cmd::Bundle,
+                    "unbundle" => Cmd::Unbundle,
                     "install-context-menu" | "install" => Cmd::InstallMenu,
                     "uninstall-context-menu" | "uninstall" => Cmd::UninstallMenu,
                     "help" => Cmd::Help,
@@ -306,6 +316,8 @@ Usage:
   shredwin.exe encrypt <paths...>       encrypt files/folders into .swenc containers
   shredwin.exe decrypt <paths...>       decrypt .swenc containers (passphrase needed)
   shredwin.exe crypto-erase <paths...>  overwrite + delete .swenc files (IRREVERSIBLE)
+  shredwin.exe bundle <paths...>        pack files/folders into one encrypted .swarc
+  shredwin.exe unbundle <bundle> [dest] extract .swarc bundles into a folder
   shredwin.exe install-context-menu     register "Shred Permanently" (elevated)
   shredwin.exe uninstall-context-menu   remove the registration
   shredwin.exe --selftest               verify crypto, shred and sweep primitives
@@ -349,6 +361,8 @@ Examples:
   shredwin.exe encrypt D:\private\report.docx    (original kept; shred it after)
   shredwin.exe decrypt D:\private\report.docx.swenc
   shredwin.exe crypto-erase D:\private --force
+  shredwin.exe bundle D:\private\report.docx
+  shredwin.exe unbundle D:\private\bundle.swarc D:\restore
   shredwin.exe install"#
     );
 }
@@ -1149,6 +1163,73 @@ fn run_crypto_erase(p: &Parsed) -> i32 {
     }
 }
 
+/// Pack the given files/folders into one encrypted .swarc bundle. Folder
+/// structure is preserved (raw targets are passed, not collect_files).
+fn run_bundle(p: &Parsed) -> i32 {
+    if p.paths.is_empty() {
+        eprintln!("usage: shredwin bundle <files or folders...>");
+        return 2;
+    }
+    let out = crypto::bundle_output_path(&p.paths[0]);
+    let pw = match resolve_passphrase(p, true) {
+        Some(pw) => pw,
+        None => return 2,
+    };
+    println!("================================================================");
+    println!("  BUNDLE — pack into one encrypted .swarc");
+    println!("================================================================");
+    println!("  {} target(s) -> {}", p.paths.len(), out.display());
+    println!("  Originals are kept. There is NO recovery if the passphrase");
+    println!("  is lost.");
+    println!("================================================================");
+    match crypto::bundle_encrypt(&p.paths, &out, &pw) {
+        Ok(()) => {
+            println!("Bundled into {}", out.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("bundle failed: {e}");
+            1
+        }
+    }
+}
+
+/// Extract one or more .swarc bundles into a destination folder. With a single
+/// path argument the destination defaults to the bundle's own parent folder.
+fn run_unbundle(p: &Parsed) -> i32 {
+    if p.paths.is_empty() {
+        eprintln!("usage: shredwin unbundle <bundle.swarc> [dest-folder]");
+        return 2;
+    }
+    let container = &p.paths[0];
+    if !crypto::is_bundle(container) {
+        eprintln!("not a .swarc bundle: {}", container.display());
+        return 2;
+    }
+    let dest = if p.paths.len() > 1 {
+        p.paths[1].clone()
+    } else {
+        match container.parent() {
+            Some(par) if !par.as_os_str().is_empty() => par.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    };
+    let pw = match resolve_passphrase(p, false) {
+        Some(pw) => pw,
+        None => return 2,
+    };
+    match crypto::bundle_decrypt(container, &pw, &dest) {
+        Ok(n) => {
+            println!("Extracted {n} file(s) into {}", dest.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("unbundle failed: {e}");
+            1
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // --selftest: end-to-end verification of the destructive primitives
 // ---------------------------------------------------------------------------
@@ -1249,7 +1330,85 @@ fn run_selftest() -> i32 {
         );
     }
 
-    // 5. Stale wipe-temp sweep: plant a fake leftover at the C:\ root and
+    // 5. Bundle round-trip: pack a folder + a loose file, unpack, verify.
+    let bsrc = dir.join("selftest-bundle-src");
+    let _ = std::fs::create_dir_all(bsrc.join("sub"));
+    let _ = std::fs::write(bsrc.join("a.txt"), b"bundle A");
+    let _ = std::fs::write(bsrc.join("sub").join("b.txt"), b"bundle B");
+    let loose = dir.join("selftest-loose.txt");
+    let _ = std::fs::write(&loose, b"bundle loose");
+    let bundle_path = dir.join("selftest-bundle.swarc");
+    let dest = dir.join("selftest-bundle-out");
+    let targets = vec![bsrc.clone(), loose.clone()];
+    let rt = crypto::bundle_encrypt(&targets, &bundle_path, pw)
+        .and_then(|_| crypto::bundle_decrypt(&bundle_path, pw, &dest))
+        .and_then(|n| {
+            if n != 3 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected 3 files, got {n}"),
+                ));
+            }
+            let fa = dest.join("selftest-bundle-src").join("a.txt");
+            let fb = dest.join("selftest-bundle-src").join("sub").join("b.txt");
+            let fc = dest.join("selftest-loose.txt");
+            let a_ok = std::fs::read(&fa)
+                .map(|g| g == b"bundle A".to_vec())
+                .unwrap_or(false);
+            let b_ok = std::fs::read(&fb)
+                .map(|g| g == b"bundle B".to_vec())
+                .unwrap_or(false);
+            let c_ok = std::fs::read(&fc)
+                .map(|g| g == b"bundle loose".to_vec())
+                .unwrap_or(false);
+            if a_ok && b_ok && c_ok {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "restored file content mismatch",
+                ))
+            }
+        });
+    match rt {
+        Ok(_) => {
+            passed += 1;
+            println!("PASS  bundle round-trip (pack folder + file -> unpack -> restored)");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("FAIL  bundle round-trip: {e}");
+        }
+    }
+
+    // 6. A wrong passphrase must fail bundle authentication.
+    let bundle2 = dir.join("selftest-bundle2.swarc");
+    let bad_bundle =
+        crypto::bundle_encrypt(std::slice::from_ref(&loose), &bundle2, pw).and_then(|_| {
+            match crypto::bundle_decrypt(
+                &bundle2,
+                "wrong-passphrase",
+                &dir.join("selftest-bundle-out2"),
+            ) {
+                Err(_) => Ok(()),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "wrong passphrase was accepted",
+                )),
+            }
+        });
+    match bad_bundle {
+        Ok(_) => {
+            passed += 1;
+            println!("PASS  bundle wrong passphrase rejected");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("FAIL  bundle wrong passphrase rejected: {e}");
+        }
+    }
+
+    // 7. Stale wipe-temp sweep: plant a fake leftover at the C:\ root and
     //    confirm the sweep removes it. Skipped when the root is not writable
     //    (self-test run without elevation).
     let planted = Path::new("C:\\.shredwin_0000000000000000.tmp");
@@ -1395,6 +1554,8 @@ pub fn run(args: &[OsString]) -> i32 {
         Cmd::Encrypt => run_encrypt(&p),
         Cmd::Decrypt => run_decrypt(&p),
         Cmd::CryptoErase => run_crypto_erase(&p),
+        Cmd::Bundle => run_bundle(&p),
+        Cmd::Unbundle => run_unbundle(&p),
         Cmd::SelfTest => run_selftest(),
         Cmd::Schedule => run_schedule(&p),
         Cmd::InstallMenu => match menu::install_context_menu() {

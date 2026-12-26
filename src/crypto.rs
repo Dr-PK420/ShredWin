@@ -55,6 +55,15 @@ const PBKDF2_ITERATIONS: u64 = 200_000;
 const BLOCK_LEN: usize = 16;
 const HEADER_LEN: usize = MAGIC.len() + 1 + SALT_LEN + IV_LEN;
 
+// Bundle (.swarc): one encrypted archive holding many files/folders. Same
+// AES-256-CBC + HMAC envelope as .swenc, but a distinct magic so the two
+// container kinds are never confused. The inner "store" payload (no
+// compression) carries a manifest of UTF-16 relative paths + file bytes.
+pub const ARC_EXT: &str = "swarc";
+const ARC_MAGIC: &[u8; 8] = b"SWARC001";
+const PAK_MAGIC: &[u8; 8] = b"SWPAK001"; // inner packed-archive magic
+const PAK_VERSION: u8 = 1;
+
 // ---------------------------------------------------------------------------
 // CNG plumbing
 // ---------------------------------------------------------------------------
@@ -446,6 +455,360 @@ pub fn plain_path(container: &Path) -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
+// Bundles (.swarc) — many files/folders packed into one encrypted archive
+// ---------------------------------------------------------------------------
+//
+// A bundle packs the given targets into a single store payload (no
+// compression): a manifest of UTF-16 relative paths followed by each file's
+// bytes. The payload is then sealed with the same AES-256-CBC + HMAC envelope
+// as .swenc under a distinct magic (SWARC001). Extraction validates every
+// stored path and refuses traversal (".."), absolute paths and drive letters,
+// so a crafted bundle cannot write outside the chosen destination. The whole
+// bundle is held in memory, so it must fit in RAM.
+
+/// Where a bundle is written by default: `<first target's parent>/<stem>.swarc`.
+pub fn bundle_output_path(first: &Path) -> PathBuf {
+    let stem = first
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bundle".to_string());
+    let parent = first
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    parent.join(format!("{stem}.{ARC_EXT}"))
+}
+
+/// True if `path` carries the `.swarc` magic (cheap content check for the GUI).
+pub fn is_bundle(path: &Path) -> bool {
+    use std::io::Read;
+    std::fs::File::open(path)
+        .and_then(|mut f| {
+            let mut head = [0u8; 8];
+            f.read_exact(&mut head)?;
+            Ok(head == *ARC_MAGIC)
+        })
+        .unwrap_or(false)
+}
+
+/// Pack `targets` (files and/or folders) into one store blob, then seal it into
+/// `output`. Folder structure is preserved: bundling `photos` yields entries
+/// `photos/...`. Refuses to overwrite an existing `output`.
+pub fn bundle_encrypt(targets: &[PathBuf], output: &Path, passphrase: &str) -> io::Result<()> {
+    if targets.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no targets to bundle",
+        ));
+    }
+    if output.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("output already exists: {}", output.display()),
+        ));
+    }
+    let mut plan: Vec<(String, PathBuf)> = Vec::new(); // (rel path, source file)
+    for t in targets {
+        add_to_plan(t, &mut plan)?;
+    }
+    if plan.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the targets contain no files",
+        ));
+    }
+    let blob = pack_archive(&plan)?;
+    let mut container = seal_container(&blob, passphrase, ARC_MAGIC)?;
+    std::fs::write(output, &container)?;
+    scrub(&mut container);
+    Ok(())
+}
+
+/// Decrypt a `.swarc` bundle into `dest`, recreating the stored folder
+/// structure. Existing same-named files are overwritten. Returns the number of
+/// files extracted.
+pub fn bundle_decrypt(container: &Path, passphrase: &str, dest: &Path) -> io::Result<usize> {
+    let data = std::fs::read(container)?;
+    let blob = open_container(&data, passphrase, ARC_MAGIC)?;
+
+    if blob.len() < 8 + 1 + 4 || &blob[..8] != PAK_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bundle payload is not a ShredWin archive",
+        ));
+    }
+    let mut pos = 8;
+    if blob[pos] != PAK_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported bundle version",
+        ));
+    }
+    pos += 1;
+    let count = read_u32(&blob, &mut pos)? as usize;
+
+    std::fs::create_dir_all(dest)?;
+    let mut extracted = 0usize;
+    for _ in 0..count {
+        let rel = read_u16_path(&blob, &mut pos)?;
+        let size = read_u64(&blob, &mut pos)? as usize;
+        if pos + size > blob.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated bundle payload",
+            ));
+        }
+        let out = safe_dest(dest, &rel)?;
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&out, &blob[pos..pos + size])?;
+        pos += size;
+        extracted += 1;
+    }
+    Ok(extracted)
+}
+
+/// Walk one target and append (rel path, source) entries to `plan`. Files are
+/// added by name; folders are walked recursively with the folder name as the
+/// first path component. Symlinks and reparse points are skipped.
+fn add_to_plan(target: &Path, plan: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+    let ft = std::fs::symlink_metadata(target)?.file_type();
+    if ft.is_file() {
+        if let Some(name) = target.file_name() {
+            plan.push((name.to_string_lossy().into_owned(), target.to_path_buf()));
+        }
+        return Ok(());
+    }
+    if ft.is_dir() {
+        let dir_name = target
+            .file_name()
+            .ok_or_else(|| io::Error::other("cannot bundle a path with no name"))?
+            .to_string_lossy()
+            .into_owned();
+        walk_for_plan(target, &dir_name, plan)?;
+        return Ok(());
+    }
+    Ok(()) // symlinks / reparse points / other types are skipped
+}
+
+fn walk_for_plan(dir: &Path, prefix: &str, plan: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = std::fs::symlink_metadata(&path)?.file_type();
+        if ft.is_dir() {
+            // symlink_metadata reports the link itself, so a symlinked dir is
+            // is_symlink, not is_dir, and is skipped here naturally.
+            let sub = format!("{}/{}", prefix, entry.file_name().to_string_lossy());
+            walk_for_plan(&path, &sub, plan)?;
+        } else if ft.is_file() {
+            let rel = format!("{}/{}", prefix, entry.file_name().to_string_lossy());
+            plan.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+/// Serialize `plan` into the store blob: magic, version, entry count, then per
+/// entry a UTF-16 path length + path and the file bytes. Store-only (no
+/// compression), so the blob is roughly the sum of the file sizes.
+fn pack_archive(plan: &[(String, PathBuf)]) -> io::Result<Vec<u8>> {
+    let mut blob = Vec::new();
+    blob.extend_from_slice(PAK_MAGIC);
+    blob.push(PAK_VERSION);
+    blob.extend_from_slice(&(plan.len() as u32).to_le_bytes());
+    for (rel, src) in plan {
+        let utf16: Vec<u16> = rel.encode_utf16().collect();
+        blob.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+        for u in &utf16 {
+            blob.extend_from_slice(&u.to_le_bytes());
+        }
+        let data = std::fs::read(src)?;
+        blob.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&data);
+    }
+    Ok(blob)
+}
+
+/// Resolve a stored entry path under `dest`, rejecting anything that could
+/// escape the destination (zip-slip): "..", absolute paths, drive letters and
+/// embedded colons/NULs. Returns the full output path.
+fn safe_dest(dest: &Path, rel: &str) -> io::Result<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid entry path",
+        ));
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "absolute entry path rejected",
+        ));
+    }
+    let b = rel.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "drive-letter entry path rejected",
+        ));
+    }
+    let mut out = dest.to_path_buf();
+    let mut any = false;
+    for comp in rel.split(['/', '\\']) {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "path traversal ('..') rejected",
+            ));
+        }
+        if comp.contains(':') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "illegal character in entry path",
+            ));
+        }
+        out.push(comp);
+        any = true;
+    }
+    if !any {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty entry path",
+        ));
+    }
+    Ok(out)
+}
+
+fn read_u32(buf: &[u8], pos: &mut usize) -> io::Result<u32> {
+    if *pos + 4 > buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated bundle header",
+        ));
+    }
+    let v = u32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+    *pos += 4;
+    Ok(v)
+}
+
+fn read_u64(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
+    if *pos + 8 > buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated bundle header",
+        ));
+    }
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&buf[*pos..*pos + 8]);
+    *pos += 8;
+    Ok(u64::from_le_bytes(a))
+}
+
+fn read_u16_path(buf: &[u8], pos: &mut usize) -> io::Result<String> {
+    let units = read_u32(buf, pos)? as usize;
+    if *pos + units * 2 > buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated entry path",
+        ));
+    }
+    let mut chars = vec![0u16; units];
+    for c in chars.iter_mut() {
+        *c = u16::from_le_bytes([buf[*pos], buf[*pos + 1]]);
+        *pos += 2;
+    }
+    String::from_utf16(&chars)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid entry path"))
+}
+
+/// Seal `plaintext` into a container carrying `magic`, using the same envelope
+/// as .swenc (PBKDF2 salt + random IV + AES-256-CBC + encrypt-then-MAC).
+fn seal_container(plaintext: &[u8], passphrase: &str, magic: &[u8; 8]) -> io::Result<Vec<u8>> {
+    if passphrase.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "passphrase must not be empty",
+        ));
+    }
+    let mut salt = [0u8; SALT_LEN];
+    let mut iv = [0u8; IV_LEN];
+    win32fs::random_bytes(&mut salt);
+    win32fs::random_bytes(&mut iv);
+
+    let mut derived = [0u8; DERIVED_LEN];
+    derive_key(passphrase.as_bytes(), &salt, &mut derived)?;
+
+    let mut padded = pkcs7_pad(plaintext);
+    let ciphertext = aes_cbc(&derived[..KEY_LEN], &iv, &padded, true)?;
+    scrub(&mut padded);
+
+    let mut container = Vec::with_capacity(HEADER_LEN + ciphertext.len() + TAG_LEN);
+    container.extend_from_slice(magic);
+    container.push(FORMAT_VERSION);
+    container.extend_from_slice(&salt);
+    container.extend_from_slice(&iv);
+    container.extend_from_slice(&ciphertext);
+    let tag = hmac_sha256(&derived[KEY_LEN..], &container)?;
+    container.extend_from_slice(&tag);
+    scrub(&mut derived);
+    Ok(container)
+}
+
+/// Open a container sealed by `seal_container`: verify magic + version + HMAC,
+/// then decrypt. Returns the plaintext payload. A wrong passphrase or tampered
+/// data fails cleanly at the MAC check.
+fn open_container(data: &[u8], passphrase: &str, magic: &[u8; 8]) -> io::Result<Vec<u8>> {
+    if passphrase.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "passphrase must not be empty",
+        ));
+    }
+    if data.len() < HEADER_LEN + TAG_LEN || &data[..magic.len()] != magic {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a ShredWin bundle (.swarc)",
+        ));
+    }
+    if data[magic.len()] != FORMAT_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported container version {}", data[magic.len()]),
+        ));
+    }
+
+    let salt = &data[magic.len() + 1..magic.len() + 1 + SALT_LEN];
+    let iv = &data[magic.len() + 1 + SALT_LEN..HEADER_LEN];
+    let body_end = data.len() - TAG_LEN;
+    let ciphertext = &data[HEADER_LEN..body_end];
+    let tag = &data[body_end..];
+
+    let mut derived = [0u8; DERIVED_LEN];
+    derive_key(passphrase.as_bytes(), salt, &mut derived)?;
+
+    let expected = hmac_sha256(&derived[KEY_LEN..], &data[..body_end])?;
+    if !constant_time_eq(&expected, tag) {
+        scrub(&mut derived);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "authentication failed — wrong passphrase or corrupted file",
+        ));
+    }
+
+    let mut padded = aes_cbc(&derived[..KEY_LEN], iv, ciphertext, false)?;
+    let plaintext = pkcs7_unpad(&padded)?.to_vec();
+    scrub(&mut padded);
+    scrub(&mut derived);
+    Ok(plaintext)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -620,5 +983,105 @@ mod tests {
         // The plaintext original is deliberately untouched by crypto_erase.
         assert!(src.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_round_trip_preserves_structure() {
+        let dir = scratch_dir("bundle");
+        let folder = dir.join("myfolder");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(folder.join("sub").join("b.txt"), b"beta").unwrap();
+        let loose = write_temp(&dir, "loose.txt", b"gamma");
+
+        let output = bundle_output_path(&folder);
+        assert_eq!(output, dir.join("myfolder.swarc"));
+        bundle_encrypt(&[folder.clone(), loose.clone()], &output, PW).unwrap();
+        assert!(output.exists());
+        assert!(is_bundle(&output));
+        assert!(!is_container(&output));
+
+        let dest = dir.join("restored");
+        let n = bundle_decrypt(&output, PW, &dest).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(
+            std::fs::read(dest.join("myfolder").join("a.txt")).unwrap(),
+            b"alpha"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("myfolder").join("sub").join("b.txt")).unwrap(),
+            b"beta"
+        );
+        assert_eq!(std::fs::read(dest.join("loose.txt")).unwrap(), b"gamma");
+        // Originals must be untouched by bundling.
+        assert!(folder.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_wrong_passphrase_rejected() {
+        let dir = scratch_dir("bundlepw");
+        let src = write_temp(&dir, "a.txt", b"payload");
+        let output = bundle_output_path(&src);
+        bundle_encrypt(&[src], &output, PW).unwrap();
+
+        let dest = dir.join("out");
+        let err = bundle_decrypt(&output, "wrong passphrase", &dest).unwrap_err();
+        assert!(
+            err.to_string().contains("authentication failed"),
+            "got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_refuses_to_overwrite() {
+        let dir = scratch_dir("bundleow");
+        let src = write_temp(&dir, "a.txt", b"payload");
+        let output = bundle_output_path(&src);
+        bundle_encrypt(&[src], &output, PW).unwrap();
+        // Bundling again to the same path must fail rather than clobber it.
+        let err = bundle_encrypt(std::slice::from_ref(&output), &output, PW).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_rejects_traversal_paths() {
+        let dir = scratch_dir("bundletrav");
+        // Craft a sealed blob whose single entry escapes the destination.
+        let mut blob = Vec::new();
+        blob.extend_from_slice(PAK_MAGIC);
+        blob.push(PAK_VERSION);
+        blob.extend_from_slice(&1u32.to_le_bytes());
+        let rel: Vec<u16> = "../evil.txt".encode_utf16().collect();
+        blob.extend_from_slice(&(rel.len() as u32).to_le_bytes());
+        for u in &rel {
+            blob.extend_from_slice(&u.to_le_bytes());
+        }
+        blob.extend_from_slice(&(b"pwned".len() as u64).to_le_bytes());
+        blob.extend_from_slice(b"pwned");
+        let container = seal_container(&blob, PW, ARC_MAGIC).unwrap();
+        let path = write_temp(&dir, "evil.swarc", &container);
+
+        let dest = dir.join("out");
+        let err = bundle_decrypt(&path, PW, &dest).unwrap_err();
+        assert!(err.to_string().contains("traversal"), "got: {err}");
+        assert!(!dest.join("evil.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_dest_rejects_unsafe_paths() {
+        let dest = Path::new("out");
+        let good = safe_dest(dest, "a/b.txt").unwrap();
+        assert_eq!(good.components().count(), 3);
+        assert_eq!(good.file_name().unwrap(), "b.txt");
+        assert!(safe_dest(dest, "sub/./b.txt").is_ok());
+        assert!(safe_dest(dest, "../evil").is_err());
+        assert!(safe_dest(dest, "a/../../evil").is_err());
+        assert!(safe_dest(dest, "/etc/passwd").is_err());
+        assert!(safe_dest(dest, "").is_err());
+        assert!(safe_dest(dest, "a:b").is_err());
     }
 }
