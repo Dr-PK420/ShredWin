@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::crypto;
 use crate::menu;
 use crate::sanitize::{self, SanitizeAction};
 use crate::shred::{
@@ -43,6 +44,9 @@ pub fn detect_cli(args: &[OsString]) -> bool {
                 | "shred-bin"
                 | "wipe-free"
                 | "sanitize"
+                | "encrypt"
+                | "decrypt"
+                | "crypto-erase"
                 | "install-context-menu"
                 | "install"
                 | "uninstall-context-menu"
@@ -81,6 +85,9 @@ enum Cmd {
     ShredBin,
     WipeFree,
     Sanitize,
+    Encrypt,
+    Decrypt,
+    CryptoErase,
     InstallMenu,
     UninstallMenu,
     Help,
@@ -100,6 +107,7 @@ struct Parsed {
     force_zerofill: bool,
     drive: Option<u32>,
     action: Option<SanitizeAction>,
+    passphrase: Option<String>,
 }
 
 enum Tok {
@@ -124,6 +132,7 @@ fn parse(args: &[OsString]) -> Parsed {
         force_zerofill: false,
         drive: None,
         action: None,
+        passphrase: None,
     };
 
     let mut toks: Vec<Tok> = Vec::new();
@@ -157,6 +166,9 @@ fn parse(args: &[OsString]) -> Parsed {
                 "shred-bin" | "shredbin" => p.cmd = Cmd::ShredBin,
                 "wipe-free" | "--wipe-free" => p.cmd = Cmd::WipeFree,
                 "sanitize" | "--sanitize" => p.cmd = Cmd::Sanitize,
+                "encrypt" | "--encrypt" => p.cmd = Cmd::Encrypt,
+                "decrypt" | "--decrypt" => p.cmd = Cmd::Decrypt,
+                "crypto-erase" | "--crypto-erase" => p.cmd = Cmd::CryptoErase,
                 "install-context-menu" | "install" | "--install-menu" => p.cmd = Cmd::InstallMenu,
                 "uninstall-context-menu" | "uninstall" | "--uninstall-menu" => {
                     p.cmd = Cmd::UninstallMenu
@@ -167,6 +179,12 @@ fn parse(args: &[OsString]) -> Parsed {
                 "--no-verify" => p.verify = false,
                 "--force-multipass" => p.force_multipass = true,
                 "--force-zerofill" => p.force_zerofill = true,
+                "--passphrase" | "-p" => {
+                    if let Some(v) = value(&i, &toks) {
+                        p.passphrase = Some(v);
+                        i += 1;
+                    }
+                }
                 "--drive" | "-d" => {
                     if let Some(v) = value(&i, &toks) {
                         p.drive = v.trim().parse::<u32>().ok();
@@ -210,6 +228,9 @@ fn parse(args: &[OsString]) -> Parsed {
                         | "shred-bin"
                         | "wipe-free"
                         | "sanitize"
+                        | "encrypt"
+                        | "decrypt"
+                        | "crypto-erase"
                         | "install-context-menu"
                         | "install"
                         | "uninstall-context-menu"
@@ -222,6 +243,9 @@ fn parse(args: &[OsString]) -> Parsed {
                     "shred-bin" => Cmd::ShredBin,
                     "wipe-free" => Cmd::WipeFree,
                     "sanitize" => Cmd::Sanitize,
+                    "encrypt" => Cmd::Encrypt,
+                    "decrypt" => Cmd::Decrypt,
+                    "crypto-erase" => Cmd::CryptoErase,
                     "install-context-menu" | "install" => Cmd::InstallMenu,
                     "uninstall-context-menu" | "uninstall" => Cmd::UninstallMenu,
                     "help" => Cmd::Help,
@@ -254,6 +278,9 @@ Usage:
   shredwin.exe wipe-free <path>         wipe free space on a volume
   shredwin.exe sanitize                 list physical drives + NVMe sanitize capabilities
   shredwin.exe sanitize --drive <n>     NVMe Sanitize on drive n (IRREVERSIBLE)
+  shredwin.exe encrypt <paths...>       encrypt files/folders into .swenc containers
+  shredwin.exe decrypt <paths...>       decrypt .swenc containers (passphrase needed)
+  shredwin.exe crypto-erase <paths...>  overwrite + delete .swenc files (IRREVERSIBLE)
   shredwin.exe install-context-menu     register "Shred Permanently" (elevated)
   shredwin.exe uninstall-context-menu   remove the registration
   shredwin.exe --cli shred <paths...>   headless shred of bare paths
@@ -272,6 +299,9 @@ Options:
                                         (default: DSM retrim on TRIM volumes)
   --drive <n>                           physical drive number (sanitize)
   --action <block|crypto>               sanitize operation (NVMe only)
+  --passphrase <pw>                     encryption passphrase (prompted if omitted;
+                                        a passphrase starting with '-' cannot be
+                                        passed this way — enter it at the prompt)
   -h, --help                            this help
   -V, --version                         version
 
@@ -282,6 +312,9 @@ Examples:
   shredwin.exe shred C:\temp\junk -f
   shredwin.exe shred-bin -f
   shredwin.exe wipe-free D:\ --method schneier
+  shredwin.exe encrypt D:\private\report.docx    (original kept; shred it after)
+  shredwin.exe decrypt D:\private\report.docx.swenc
+  shredwin.exe crypto-erase D:\private --force
   shredwin.exe install"#
     );
 }
@@ -849,6 +882,224 @@ fn confirm_typed(expected: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Encrypted write (.swenc): encrypt / decrypt / crypto-erase
+// ---------------------------------------------------------------------------
+
+/// Read a console line with echo disabled (passphrases are never shown).
+/// Refuses non-console stdin — scripted runs use --passphrase instead, same
+/// philosophy as confirm_typed: never silently consume piped input.
+fn read_passphrase_hidden(prompt: &str) -> Option<String> {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, STD_INPUT_HANDLE,
+    };
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+
+    let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if h.is_null() || h as isize == -1 || !crate::win32fs::stdin_is_console() {
+        eprintln!("Refusing: stdin is not a console. Pass --passphrase <pw> for scripted use.");
+        return None;
+    }
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let mut mode = 0u32;
+    let had_mode = unsafe { GetConsoleMode(h, &mut mode) } != 0;
+    if had_mode {
+        let _ = unsafe { SetConsoleMode(h, (mode & !ENABLE_ECHO_INPUT) | ENABLE_LINE_INPUT) };
+    }
+    let mut line = String::new();
+    let ok = io::stdin().read_line(&mut line).is_ok();
+    if had_mode {
+        let _ = unsafe { SetConsoleMode(h, mode) }; // restore echo
+    }
+    println!(); // nothing was echoed; end the line cleanly
+    if !ok {
+        return None;
+    }
+    Some(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// --passphrase flag or interactive prompt. `confirm` asks twice (encrypt).
+fn resolve_passphrase(p: &Parsed, confirm: bool) -> Option<String> {
+    if let Some(pw) = &p.passphrase {
+        if pw.is_empty() {
+            eprintln!("--passphrase must not be empty.");
+            return None;
+        }
+        return Some(pw.clone());
+    }
+    let first = match read_passphrase_hidden("Passphrase: ") {
+        Some(s) => s,
+        None => return None,
+    };
+    if first.is_empty() {
+        eprintln!("Passphrase must not be empty.");
+        return None;
+    }
+    if confirm {
+        let second = match read_passphrase_hidden("Repeat passphrase: ") {
+            Some(s) => s,
+            None => return None,
+        };
+        if second != first {
+            eprintln!("Passphrases do not match.");
+            return None;
+        }
+    }
+    Some(first)
+}
+
+/// Where decrypt_file writes the plaintext by default (mirrors crypto's
+/// naming so the CLI can warn about overwrites before starting).
+fn expected_plain(container: &Path) -> PathBuf {
+    if container.extension().is_some_and(|e| e == crypto::EXT) {
+        container.with_extension("")
+    } else {
+        let mut s = container.as_os_str().to_os_string();
+        s.push(".dec");
+        PathBuf::from(s)
+    }
+}
+
+fn run_encrypt(p: &Parsed) -> i32 {
+    if p.paths.is_empty() {
+        eprintln!("usage: shredwin encrypt <files or folders...>");
+        return 2;
+    }
+    let files = shred::collect_files(&p.paths);
+    if files.is_empty() {
+        eprintln!("No files found for the given paths.");
+        return 2;
+    }
+    let todo: Vec<PathBuf> = files.into_iter().filter(|f| !crypto::is_container(f)).collect();
+    if todo.is_empty() {
+        println!("Everything given is already a .swenc container — nothing to encrypt.");
+        return 0;
+    }
+    let passphrase = match resolve_passphrase(p, true) {
+        Some(s) => s,
+        None => return 1,
+    };
+    println!(
+        "Encrypting {} file(s) into .swenc containers — originals are kept; \
+         shred them once you have verified the containers.",
+        todo.len()
+    );
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for f in &todo {
+        match crypto::encrypt_file(f, &passphrase) {
+            Ok(out) => {
+                ok += 1;
+                println!("  encrypted -> {}", out.display());
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("  failed {}: {e}", f.display());
+            }
+        }
+    }
+    println!("{ok} encrypted, {failed} failed.");
+    if failed > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn run_decrypt(p: &Parsed) -> i32 {
+    if p.paths.is_empty() {
+        eprintln!("usage: shredwin decrypt <files or folders...>");
+        return 2;
+    }
+    let files = shred::collect_files(&p.paths);
+    let todo: Vec<PathBuf> = files.into_iter().filter(|f| crypto::is_container(f)).collect();
+    if todo.is_empty() {
+        println!("No .swenc containers found for the given paths.");
+        return 0;
+    }
+    let passphrase = match resolve_passphrase(p, false) {
+        Some(s) => s,
+        None => return 1,
+    };
+    println!(
+        "Decrypting {} container(s) — containers are kept; crypto-erase them \
+         when you no longer need the ciphertext.",
+        todo.len()
+    );
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    for f in &todo {
+        let out = expected_plain(f);
+        if out.exists() {
+            skipped += 1;
+            eprintln!("  skipped {}: output already exists ({})", f.display(), out.display());
+            continue;
+        }
+        match crypto::decrypt_file(f, &passphrase, None) {
+            Ok(out) => {
+                ok += 1;
+                println!("  decrypted -> {}", out.display());
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("  failed {}: {e}", f.display());
+            }
+        }
+    }
+    println!("{ok} decrypted, {failed} failed, {skipped} skipped.");
+    if failed > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn run_crypto_erase(p: &Parsed) -> i32 {
+    if p.paths.is_empty() {
+        eprintln!("usage: shredwin crypto-erase <files or folders...>");
+        return 2;
+    }
+    let files = shred::collect_files(&p.paths);
+    if files.is_empty() {
+        println!("Nothing to erase.");
+        return 0;
+    }
+    println!("================================================================");
+    println!("  WARNING — IRREVERSIBLE CRYPTO-ERASE");
+    println!("================================================================");
+    println!("  {} file(s) will be overwritten with random data and deleted.", files.len());
+    println!("  For .swenc containers this removes the ciphertext for good;");
+    println!("  for plain files it is total, unrecoverable destruction.");
+    println!("================================================================");
+    if !p.force && !confirm_typed("ERASE") {
+        println!("Aborted — nothing was erased.");
+        return 0;
+    }
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for f in &files {
+        match crypto::crypto_erase(f) {
+            Ok(()) => {
+                ok += 1;
+                println!("  erased {}", f.display());
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("  failed {}: {e}", f.display());
+            }
+        }
+    }
+    println!("{ok} erased, {failed} failed.");
+    if failed > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry
 // ---------------------------------------------------------------------------
 
@@ -873,6 +1124,9 @@ pub fn run(args: &[OsString]) -> i32 {
         Cmd::ShredBin => run_shred_bin(&p),
         Cmd::WipeFree => run_wipe_free(&p),
         Cmd::Sanitize => run_sanitize(&p),
+        Cmd::Encrypt => run_encrypt(&p),
+        Cmd::Decrypt => run_decrypt(&p),
+        Cmd::CryptoErase => run_crypto_erase(&p),
         Cmd::InstallMenu => match menu::install_context_menu() {
             Ok(()) => {
                 menu::set_menu_pref_installed(true);

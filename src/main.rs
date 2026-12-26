@@ -6,13 +6,14 @@
 //!   • Launched by double-click / context menu -> FreeConsole() leaves no
 //!     terminal behind and the native Win32 GUI opens.
 //!
-//! Mode selection: any subcommand (shred / shred-bin / wipe-free / sanitize / install /
-//! uninstall), `--cli`, `--help`, `-V`, or a flag-style `--shred` / `--wipe-free`
-//! run headless; anything else opens the GUI.
+//! Mode selection: any subcommand (shred / shred-bin / wipe-free / sanitize / encrypt /
+//! decrypt / crypto-erase / install / uninstall), `--cli`, `--help`, `-V`, or a flag-style
+//! `--shred` / `--wipe-free` run headless; anything else opens the GUI.
 
 #![windows_subsystem = "windows"]
 
 mod cli;
+mod crypto;
 mod gui;
 mod menu;
 mod sanitize;

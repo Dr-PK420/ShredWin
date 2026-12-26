@@ -36,11 +36,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgItem, GetWindow,
     GetWindowLongPtrW, GetWindowRect, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT,
     LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LoadCursorW, LoadIconW,
-    MessageBoxW, MSG, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowTextW, SetWindowLongPtrW, ShowWindow, WNDCLASSEXW, CW_USEDEFAULT, CS_HREDRAW, CS_VREDRAW,
-    GWL_STYLE, GWLP_USERDATA, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, SW_SHOW,
-    SW_SHOWDEFAULT, WS_CHILD, WS_CAPTION, WS_DISABLED, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE,
-    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    MessageBoxW, MSG, PeekMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowTextW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    WNDCLASSEXW, CW_USEDEFAULT, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, GWLP_USERDATA, MB_ICONINFORMATION,
+    MB_ICONWARNING, MB_OK, MB_YESNO, SW_HIDE, SW_SHOW, SW_SHOWDEFAULT, WS_CHILD, WS_CAPTION,
+    WS_DISABLED, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
     WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL, WS_VISIBLE, WM_COMMAND, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_CLOSE, WM_DESTROY, WM_DRAWITEM, WM_DROPFILES, WM_ERASEBKGND, WM_MEASUREITEM,
     WM_PAINT, WM_TIMER, WM_USER,
@@ -101,6 +101,9 @@ const IDC_DRIVE_BADGE: i32 = 112;
 const IDC_RAM: i32 = 113;
 const IDC_HELP: i32 = 114;
 const IDC_SANITIZE: i32 = 115;
+const IDC_ENCRYPT: i32 = 116;
+const IDC_DECRYPT: i32 = 117;
+const IDC_CRYPTO_ERASE: i32 = 118;
 const IDT_TIMER: usize = 1;
 const IDT_RAM_TIMER: usize = 2;
 const IDI_ICON: i32 = 101; // winres IDI_ICON1
@@ -113,6 +116,19 @@ const IDC_SND_STATUS: i32 = 204;
 const IDC_SND_GO: i32 = 205;
 const IDC_SND_CANCEL: i32 = 206;
 const ES_AUTOHSCROLL: u32 = 0x0080;
+const ES_PASSWORD: u32 = 0x0020;
+
+// Passphrase dialog control ids
+const IDC_PW_EDIT1: i32 = 211;
+const IDC_PW_EDIT2: i32 = 212;
+const IDC_PW_STATUS: i32 = 213;
+const IDC_PW_OK: i32 = 214;
+const IDC_PW_CANCEL: i32 = 215;
+
+// PeekMessage flag + edit-control color message (kept local: not needed as
+// imports elsewhere, and the names are stable Win32 constants).
+const PM_REMOVE: u32 = 1;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
 
 // Dark palette
 const C_BG: COLORREF = gdi_rgb(32, 32, 32);
@@ -172,6 +188,10 @@ WIPE FREE SPACE — makes files you already deleted unrecoverable:\n\
 SANITIZE — erases a whole physical drive via its own firmware (NVMe only):\n\
 • destroys every partition and every file on the drive — unrecoverable\n\
 • type SANITIZE to confirm; it continues inside the drive after the dialog closes\n\n\
+ENCRYPT / DECRYPT / CRYPTO-ERASE — passphrase-protected files (.swenc):\n\
+• AES-256-CBC + HMAC-SHA256, key derived from your passphrase (PBKDF2)\n\
+• Encrypt writes <name>.swenc and keeps the original; Decrypt restores it\n\
+• Crypto-erase overwrites files with random data, then deletes them\n\n\
 METHOD — the overwrite pattern used when shredding:\n\
 • Zero is the fastest; DoD, Schneier and Gutmann use progressively more passes";
     let t = to_wide(text);
@@ -720,7 +740,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
         }
         WM_COMMAND => {
             let id = (wp & 0xFFFF) as i32;
-            if let Some(st) = st {
+            // While a synchronous crypto run is pumping messages, block the
+            // destructive/long actions so they cannot interleave with it.
+            if CRYPTO_BUSY.load(Ordering::Relaxed)
+                && matches!(
+                    id,
+                    IDC_SHRED | IDC_WIPE | IDC_SANITIZE | IDC_ENCRYPT | IDC_DECRYPT | IDC_CRYPTO_ERASE
+                )
+            {
+                if let Some(st) = st {
+                    set_status(st, "Crypto operation in progress — please wait.");
+                }
+                handled = true;
+            } else if let Some(st) = st {
                 match id {
                     IDC_ADD_FILES => pick_files(st),
                     IDC_ADD_FOLDER => pick_folder(st),
@@ -757,6 +789,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
                     }
                     IDC_SANITIZE => {
                         open_sanitize_dialog(hwnd);
+                        handled = true;
+                    }
+                    IDC_ENCRYPT => {
+                        gui_encrypt(st);
+                        handled = true;
+                    }
+                    IDC_DECRYPT => {
+                        gui_decrypt(st);
+                        handled = true;
+                    }
+                    IDC_CRYPTO_ERASE => {
+                        gui_crypto_erase(st);
                         handled = true;
                     }
                     _ => {}
@@ -809,7 +853,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
             if !is_list {
                 let pressed = dis.itemState & ODS_SELECTED != 0;
                 let danger = dis.hwndItem == GetDlgItem(hwnd, IDC_SHRED)
-                    || dis.hwndItem == GetDlgItem(hwnd, IDC_SANITIZE);
+                    || dis.hwndItem == GetDlgItem(hwnd, IDC_SANITIZE)
+                    || dis.hwndItem == GetDlgItem(hwnd, IDC_CRYPTO_ERASE);
                 if let Some(st) = st {
                     let title = window_text(dis.hwndItem);
                     paint_button(hdc, r, pressed, danger, &title, st.font);
@@ -914,12 +959,12 @@ pub fn run(paths: &[PathBuf]) {
         };
         RegisterClassExW(&wc);
 
-        // Client area 560 x 480.
+        // Client area 560 x 526 (two button rows).
         let mut wr = RECT {
             left: 0,
             top: 0,
             right: 560,
-            bottom: 480,
+            bottom: 526,
         };
         let base_style = WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX;
         AdjustWindowRectEx(&mut wr, base_style, 0, WS_EX_WINDOWEDGE);
@@ -1112,6 +1157,9 @@ pub fn run(paths: &[PathBuf]) {
         button("Wipe Free Space", IDC_WIPE, 220, 432, 150, 38);
         button("Sanitize…", IDC_SANITIZE, 378, 432, 100, 38);
         button("Cancel", IDC_CANCEL, 486, 432, 62, 38);
+        button("Encrypt…", IDC_ENCRYPT, 12, 478, 168, 38);
+        button("Decrypt…", IDC_DECRYPT, 188, 478, 168, 38);
+        button("Crypto-erase…", IDC_CRYPTO_ERASE, 364, 478, 184, 38);
 
         // font pass
         for id in [
@@ -1124,6 +1172,9 @@ pub fn run(paths: &[PathBuf]) {
             IDC_CANCEL,
             IDC_HELP,
             IDC_SANITIZE,
+            IDC_ENCRYPT,
+            IDC_DECRYPT,
+            IDC_CRYPTO_ERASE,
         ] {
             let child = GetDlgItem(hwnd, id);
             if !child.is_null() {
@@ -1674,4 +1725,545 @@ fn open_sanitize_dialog(parent: HWND) {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Crypto actions — Encrypt / Decrypt / Crypto-erase over the queued targets.
+// Runs synchronously on the UI thread (same flow as sanitize); messages are
+// pumped between files so the window keeps repainting, and CRYPTO_BUSY blocks
+// the other long/destructive actions while it runs.
+// ---------------------------------------------------------------------------
+
+static CRYPTO_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Drain the message queue so repaints and timers keep running.
+unsafe fn pump_messages() {
+    let mut msg: MSG = std::mem::zeroed();
+    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+fn file_label(p: &std::path::Path) -> String {
+    p.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+unsafe fn show_crypto_result(hwnd: HWND, title: &str, msg: &str, ok: bool) {
+    let m = to_wide(msg);
+    let flags = MB_OK | if ok { MB_ICONINFORMATION } else { MB_ICONWARNING };
+    MessageBoxW(hwnd, m.as_ptr(), to_wide(title).as_ptr(), flags);
+}
+
+unsafe fn gui_encrypt(st: &mut State) {
+    if st.files.is_empty() {
+        set_status(st, "Add files or folders first.");
+        return;
+    }
+    let files = crate::shred::collect_files(&st.files);
+    if files.is_empty() {
+        set_status(st, "The targets contain no files.");
+        return;
+    }
+    let pw = match ask_passphrase(
+        st.hwnd,
+        "Encrypt Files",
+        "Enter a passphrase to encrypt these files into .swenc containers.\n\
+         The originals are kept. There is NO recovery — if the passphrase\n\
+         is lost, the encrypted data is gone.",
+        true,
+    ) {
+        Some(p) => p,
+        None => return,
+    };
+    CRYPTO_BUSY.store(true, Ordering::Relaxed);
+    let n = files.len();
+    let mut ok = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        set_status(st, &format!("Encrypting {} / {} — {}", i + 1, n, file_label(f)));
+        set_progress(st, i as i32, n as i32);
+        pump_messages();
+        match crate::crypto::encrypt_file(f, &pw) {
+            Ok(_) => ok += 1,
+            Err(e) => errors.push(format!("{}: {e}", f.display())),
+        }
+    }
+    CRYPTO_BUSY.store(false, Ordering::Relaxed);
+    set_progress(st, n as i32, n as i32);
+    let summary = if errors.is_empty() {
+        format!("Done — {ok} file(s) encrypted (.swenc), originals kept")
+    } else {
+        format!("Done — {ok} ok, {} failed", errors.len())
+    };
+    set_status(st, &summary);
+    let msg = if errors.is_empty() {
+        summary
+    } else {
+        format!("{summary}\n\n{}", errors.join("\n"))
+    };
+    show_crypto_result(st.hwnd, "Encrypt", &msg, errors.is_empty());
+}
+
+unsafe fn gui_decrypt(st: &mut State) {
+    if st.files.is_empty() {
+        set_status(st, "Add files or folders first.");
+        return;
+    }
+    let files = crate::shred::collect_files(&st.files);
+    if files.is_empty() {
+        set_status(st, "The targets contain no files.");
+        return;
+    }
+    let pw = match ask_passphrase(
+        st.hwnd,
+        "Decrypt Files",
+        "Enter the passphrase for these .swenc containers.",
+        false,
+    ) {
+        Some(p) => p,
+        None => return,
+    };
+    CRYPTO_BUSY.store(true, Ordering::Relaxed);
+    let n = files.len();
+    let mut ok = 0usize;
+    let mut skipped = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        set_status(st, &format!("Decrypting {} / {} — {}", i + 1, n, file_label(f)));
+        set_progress(st, i as i32, n as i32);
+        pump_messages();
+        if !crate::crypto::is_container(f) || crate::crypto::plain_path(f).exists() {
+            skipped += 1;
+            continue;
+        }
+        match crate::crypto::decrypt_file(f, &pw, None) {
+            Ok(_) => ok += 1,
+            Err(e) => errors.push(format!("{}: {e}", f.display())),
+        }
+    }
+    CRYPTO_BUSY.store(false, Ordering::Relaxed);
+    set_progress(st, n as i32, n as i32);
+    let mut summary = format!("Done — {ok} decrypted");
+    if skipped > 0 {
+        summary.push_str(&format!(", {skipped} skipped (not a container, or output exists)"));
+    }
+    if !errors.is_empty() {
+        summary.push_str(&format!(", {} failed", errors.len()));
+    }
+    set_status(st, &summary);
+    let msg = if errors.is_empty() {
+        summary
+    } else {
+        format!("{summary}\n\n{}", errors.join("\n"))
+    };
+    show_crypto_result(st.hwnd, "Decrypt", &msg, errors.is_empty());
+}
+
+unsafe fn gui_crypto_erase(st: &mut State) {
+    if st.files.is_empty() {
+        set_status(st, "Add files or folders first.");
+        return;
+    }
+    let files = crate::shred::collect_files(&st.files);
+    if files.is_empty() {
+        set_status(st, "The targets contain no files.");
+        return;
+    }
+    let n = files.len();
+    let question = format!(
+        "Crypto-erase {n} file{}?\n\n\
+         Every file is overwritten with random data, then deleted.\n\
+         This cannot be undone.",
+        if n == 1 { "" } else { "s" }
+    );
+    if !confirm(st, &question) {
+        return;
+    }
+    CRYPTO_BUSY.store(true, Ordering::Relaxed);
+    let mut ok = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        set_status(st, &format!("Erasing {} / {} — {}", i + 1, n, file_label(f)));
+        set_progress(st, i as i32, n as i32);
+        pump_messages();
+        match crate::crypto::crypto_erase(f) {
+            Ok(()) => {
+                ok += 1;
+                // Keep the queue honest: dropped entries are gone from disk.
+                st.files.retain(|q| q != f);
+            }
+            Err(e) => errors.push(format!("{}: {e}", f.display())),
+        }
+    }
+    CRYPTO_BUSY.store(false, Ordering::Relaxed);
+    refresh_list(st);
+    set_progress(st, n as i32, n as i32);
+    let summary = if errors.is_empty() {
+        format!("Done — {ok} file(s) crypto-erased")
+    } else {
+        format!("Done — {ok} ok, {} failed", errors.len())
+    };
+    set_status(st, &summary);
+    let msg = if errors.is_empty() {
+        summary
+    } else {
+        format!("{summary}\n\n{}", errors.join("\n"))
+    };
+    show_crypto_result(st.hwnd, "Crypto-erase", &msg, errors.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Passphrase dialog — modal, dark, masked input; optional second field that
+// must match (encrypt). Returns the passphrase or None when cancelled.
+// ---------------------------------------------------------------------------
+
+struct PwState {
+    edit1: HWND,
+    edit2: HWND,
+    status: HWND,
+    font: HGDIOBJ,
+    bg_brush: HGDIOBJ,
+    confirm: bool,
+    done: bool,
+    result: Option<String>,
+}
+
+unsafe fn pw_state_of(hwnd: HWND) -> Option<&'static mut PwState> {
+    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PwState;
+    if p.is_null() {
+        None
+    } else {
+        Some(&mut *p)
+    }
+}
+
+fn set_pw_status(st: &PwState, text: &str) {
+    let w = to_wide(text);
+    unsafe {
+        SetWindowTextW(st.status, w.as_ptr());
+    }
+}
+
+/// Edit text without trimming — passphrases must survive verbatim.
+unsafe fn edit_raw(hwnd: HWND) -> String {
+    let len = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(hwnd);
+    let mut buf = vec![0u16; len as usize + 2];
+    let n = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+        hwnd,
+        buf.as_mut_ptr(),
+        buf.len() as i32,
+    );
+    buf.truncate(n.max(0) as usize);
+    String::from_utf16_lossy(&buf)
+}
+
+unsafe extern "system" fn pw_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARAM) -> LRESULT {
+    let mut result: LRESULT = 0;
+    let mut handled = false;
+    let st = pw_state_of(hwnd);
+    match msg {
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as i32;
+            if let Some(st) = st {
+                match id {
+                    IDC_PW_OK => {
+                        let p1 = edit_raw(st.edit1);
+                        let p2 = edit_raw(st.edit2);
+                        if p1.is_empty() {
+                            set_pw_status(st, "Enter a passphrase.");
+                        } else if st.confirm && p1 != p2 {
+                            set_pw_status(st, "The two passphrases do not match.");
+                        } else {
+                            st.result = Some(p1);
+                            DestroyWindow(hwnd);
+                        }
+                    }
+                    IDC_PW_CANCEL => {
+                        DestroyWindow(hwnd);
+                    }
+                    _ => {}
+                }
+                handled = true;
+            }
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lp as *const DRAWITEMSTRUCT);
+            if let Some(st) = pw_state_of(hwnd) {
+                let pressed = dis.itemState & ODS_SELECTED != 0;
+                let title = window_text(dis.hwndItem);
+                paint_button(dis.hDC, dis.rcItem, pressed, false, &title, st.font);
+            }
+            result = 1;
+            handled = true;
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = wp as HDC;
+            SetTextColor(hdc, C_TEXT);
+            SetBkColor(hdc, C_BG);
+            result = match st {
+                Some(s) => s.bg_brush as isize,
+                None => GetStockObject(9) as isize,
+            };
+            handled = true;
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = wp as HDC;
+            SetTextColor(hdc, C_TEXT);
+            SetBkColor(hdc, C_LIST_BG);
+            result = match st {
+                Some(s) => s.bg_brush as isize,
+                None => GetStockObject(9) as isize,
+            };
+            handled = true;
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            handled = true;
+        }
+        WM_DESTROY => {
+            if let Some(st) = st {
+                st.done = true;
+            }
+            handled = true;
+        }
+        _ => {}
+    }
+    if handled {
+        result
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+/// Open the passphrase dialog with the parent disabled, like the sanitize
+/// dialog flow.
+unsafe fn ask_passphrase(parent: HWND, title: &str, prompt: &str, confirm: bool) -> Option<String> {
+    let style = GetWindowLongPtrW(parent, GWL_STYLE);
+    SetWindowLongPtrW(parent, GWL_STYLE, style | WS_DISABLED as isize);
+    let pw = passphrase_dialog(parent, title, prompt, confirm);
+    SetWindowLongPtrW(parent, GWL_STYLE, style);
+    SetForegroundWindow(parent);
+    pw
+}
+
+unsafe fn passphrase_dialog(
+    parent: HWND,
+    title: &str,
+    prompt: &str,
+    confirm: bool,
+) -> Option<String> {
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let class_name = to_wide("ShredWinPassphrase");
+    let bg = CreateSolidBrush(C_BG);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(pw_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: LoadIconW(std::ptr::null_mut(), mi_resource(IDI_ICON)),
+        hCursor: LoadCursorW(std::ptr::null_mut(), mi_resource(IDC_ARROW as i32)),
+        hbrBackground: bg,
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    RegisterClassExW(&wc);
+
+    // Client area 400 x 200, centered on the parent.
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: 400,
+        bottom: 200,
+    };
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    AdjustWindowRectEx(&mut wr, style, 0, 0);
+    let dw = wr.right - wr.left;
+    let dh = wr.bottom - wr.top;
+    let mut pr = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    GetWindowRect(parent, &mut pr);
+    let x = (pr.left + pr.right) / 2 - dw / 2;
+    let y = (pr.top + pr.bottom) / 2 - dh / 2;
+
+    let dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        class_name.as_ptr(),
+        to_wide(title).as_ptr(),
+        style,
+        x,
+        y,
+        dw,
+        dh,
+        parent,
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null_mut(),
+    );
+    if dlg.is_null() {
+        return None;
+    }
+    let dark: i32 = 1;
+    DwmSetWindowAttribute(
+        dlg,
+        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+        &dark as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+
+    let font = CreateFontW(
+        20,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        to_wide("Segoe UI").as_ptr(),
+    );
+    let st = Box::new(PwState {
+        edit1: std::ptr::null_mut(),
+        edit2: std::ptr::null_mut(),
+        status: std::ptr::null_mut(),
+        font,
+        bg_brush: bg as HGDIOBJ,
+        confirm,
+        done: false,
+        result: None,
+    });
+    let st_ptr: *mut PwState = Box::leak(st);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, st_ptr as isize);
+    let s = &mut *st_ptr;
+
+    let static_text = |text: &str, x: i32, y: i32, w: i32, h: i32| -> HWND {
+        let t = to_wide(text);
+        CreateWindowExW(
+            0,
+            to_wide("STATIC").as_ptr(),
+            t.as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            dlg,
+            0 as HANDLE,
+            hinst,
+            std::ptr::null_mut(),
+        )
+    };
+
+    static_text(prompt, 12, 12, 376, 44);
+    static_text("Passphrase", 12, 62, 90, 20);
+    s.edit1 = CreateWindowExW(
+        0,
+        to_wide("EDIT").as_ptr(),
+        std::ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+        106,
+        58,
+        282,
+        26,
+        dlg,
+        IDC_PW_EDIT1 as HANDLE,
+        hinst,
+        std::ptr::null_mut(),
+    );
+    let repeat_label = static_text("Repeat", 12, 94, 90, 20);
+    s.edit2 = CreateWindowExW(
+        0,
+        to_wide("EDIT").as_ptr(),
+        std::ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+        106,
+        90,
+        282,
+        26,
+        dlg,
+        IDC_PW_EDIT2 as HANDLE,
+        hinst,
+        std::ptr::null_mut(),
+    );
+    if !confirm {
+        ShowWindow(repeat_label, SW_HIDE);
+        ShowWindow(s.edit2, SW_HIDE);
+    }
+
+    s.status = CreateWindowExW(
+        0,
+        to_wide("STATIC").as_ptr(),
+        std::ptr::null(),
+        WS_CHILD | WS_VISIBLE,
+        12,
+        126,
+        376,
+        36,
+        dlg,
+        IDC_PW_STATUS as HANDLE,
+        hinst,
+        std::ptr::null_mut(),
+    );
+
+    let mk_btn = |text: &str, id: i32, x: i32| -> HWND {
+        let t = to_wide(text);
+        CreateWindowExW(
+            0,
+            to_wide("BUTTON").as_ptr(),
+            t.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            x,
+            166,
+            92,
+            30,
+            dlg,
+            id as HANDLE,
+            hinst,
+            std::ptr::null_mut(),
+        )
+    };
+    let ok = mk_btn("OK", IDC_PW_OK, 184);
+    let cancel = mk_btn("Cancel", IDC_PW_CANCEL, 284);
+
+    for c in [s.edit1, s.edit2, s.status, ok, cancel] {
+        SendMessageW(c, WM_SETFONT, font as usize, TRUE as isize);
+    }
+    let mut child = GetWindow(dlg, 5); // GW_CHILD
+    while !child.is_null() {
+        SendMessageW(child, WM_SETFONT, font as usize, TRUE as isize);
+        child = GetWindow(child, 2); // GW_HWNDNEXT
+    }
+
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+
+    // Nested modal loop (the parent window is disabled by the caller).
+    while !(*st_ptr).done {
+        let mut msg: MSG = std::mem::zeroed();
+        if windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(
+            &mut msg,
+            std::ptr::null_mut(),
+            0,
+            0,
+        ) <= 0
+        {
+            break;
+        }
+        DispatchMessageW(&msg);
+    }
+    (*st_ptr).result.take()
 }
