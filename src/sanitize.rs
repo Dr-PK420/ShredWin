@@ -422,9 +422,23 @@ pub fn sanitize(number: u32, action: SanitizeAction) -> Result<String, String> {
             action.name(),
             number
         )),
-        Err(e) => Err(format!(
-            "The sanitize request was rejected by the storage stack: {}. (This drive or controller may not support media reinitialization, or sanitize is restricted.)",
-            e
-        )),
+        Err(e) => {
+            if e.raw_os_error() == Some(50) {
+                // ERROR_NOT_SUPPORTED — the storage stack refuses media
+                // reinitialize for this drive. Common causes: the drive's
+                // controller does not implement the Windows sanitize interface,
+                // or the target is the system/boot drive. Say so plainly
+                // instead of reporting a generic rejection.
+                Err(format!(
+                    "PhysicalDrive{} rejected the sanitize request: this drive or controller does not expose the Windows sanitize interface (media reinitialize). This commonly happens when the target is the system/boot drive, or when the drive's controller does not implement it. ShredWin cannot firmware-erase this drive through Windows; for a full wipe of it, use file-level shred with free-space wipe instead.",
+                    number
+                ))
+            } else {
+                Err(format!(
+                    "The sanitize request was rejected by the storage stack: {}",
+                    e
+                ))
+            }
+        }
     }
 }
