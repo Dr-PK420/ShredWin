@@ -36,8 +36,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Security::Cryptography::{
-    BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDeriveKeyPBKDF2, BCryptDestroyHash,
-    BCryptDestroyKey, BCryptDecrypt, BCryptEncrypt, BCryptFinishHash,
+    BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDecrypt, BCryptDeriveKeyPBKDF2,
+    BCryptDestroyHash, BCryptDestroyKey, BCryptEncrypt, BCryptFinishHash,
     BCryptGenerateSymmetricKey, BCryptHashData, BCryptOpenAlgorithmProvider, BCryptSetProperty,
 };
 
@@ -66,10 +66,10 @@ fn nt(status: i32, what: &str) -> io::Result<()> {
     if status == 0 {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("{what} failed (NTSTATUS 0x{:08X})", status as u32),
-        ))
+        Err(io::Error::other(format!(
+            "{what} failed (NTSTATUS 0x{:08X})",
+            status as u32
+        )))
     }
 }
 
@@ -136,12 +136,7 @@ fn aes_cbc(key: &[u8], iv: &[u8], data: &[u8], encrypt: bool) -> io::Result<Vec<
     unsafe {
         let mut halg: *mut c_void = std::ptr::null_mut();
         nt(
-            BCryptOpenAlgorithmProvider(
-                &mut halg,
-                alg.as_ptr(),
-                std::ptr::null(),
-                0,
-            ),
+            BCryptOpenAlgorithmProvider(&mut halg, alg.as_ptr(), std::ptr::null(), 0),
             "open AES provider",
         )?;
         nt(
@@ -174,7 +169,11 @@ fn aes_cbc(key: &[u8], iv: &[u8], data: &[u8], encrypt: bool) -> io::Result<Vec<
         // CNG annotates pbIV as in-out (it may write the buffer back), so the
         // call gets a private copy — the caller's IV must stay pristine.
         let mut iv_buf: Vec<u8> = iv.to_vec();
-        let fn_ptr = if encrypt { BCryptEncrypt } else { BCryptDecrypt };
+        let fn_ptr = if encrypt {
+            BCryptEncrypt
+        } else {
+            BCryptDecrypt
+        };
         let st = fn_ptr(
             hkey,
             data.as_ptr() as *mut u8,
@@ -189,7 +188,14 @@ fn aes_cbc(key: &[u8], iv: &[u8], data: &[u8], encrypt: bool) -> io::Result<Vec<
         );
         BCryptDestroyKey(hkey);
         BCryptCloseAlgorithmProvider(halg, 0);
-        nt(st, if encrypt { "AES-CBC encrypt" } else { "AES-CBC decrypt" })?;
+        nt(
+            st,
+            if encrypt {
+                "AES-CBC encrypt"
+            } else {
+                "AES-CBC decrypt"
+            },
+        )?;
         out.truncate(out_len as usize);
         Ok(out)
     }
@@ -252,7 +258,7 @@ fn pkcs7_pad(data: &[u8]) -> Vec<u8> {
 }
 
 fn pkcs7_unpad(data: &[u8]) -> io::Result<&[u8]> {
-    if data.is_empty() || data.len() % BLOCK_LEN != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(BLOCK_LEN) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "container is corrupt (bad ciphertext length)",
@@ -369,7 +375,9 @@ pub fn decrypt_file(input: &Path, passphrase: &str, output: Option<&Path>) -> io
     scrub(&mut derived);
     let plaintext = pkcs7_unpad(&padded)?;
 
-    let out = output.map(PathBuf::from).unwrap_or_else(|| plain_path(input));
+    let out = output
+        .map(PathBuf::from)
+        .unwrap_or_else(|| plain_path(input));
     std::fs::write(&out, plaintext)?;
     scrub(&mut padded);
     Ok(out)
@@ -447,7 +455,8 @@ mod tests {
 
     /// Fresh unique directory under the system temp folder.
     fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("shredwin-crypto-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shredwin-crypto-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -470,12 +479,21 @@ mod tests {
             0xb1, 0x43, 0xef, 0x4d, 0x59, 0xa1, 0x49, 0x46, 0x17, 0x59, 0x97, 0x47, 0x9d, 0xbc,
             0x2d, 0x1a, 0x3c, 0xd8,
         ];
-        assert_eq!(tag, expected, "HMAC-SHA256 must match the standard test vector");
+        assert_eq!(
+            tag, expected,
+            "HMAC-SHA256 must match the standard test vector"
+        );
     }
 
     #[test]
     fn round_trip_various_sizes() {
-        for (tag, size) in [("empty", 0usize), ("one", 1), ("block", 16), ("odd", 17), ("large", 100_000)] {
+        for (tag, size) in [
+            ("empty", 0usize),
+            ("one", 1),
+            ("block", 16),
+            ("odd", 17),
+            ("large", 100_000),
+        ] {
             let dir = scratch_dir(tag);
             let data: Vec<u8> = (0..size).map(|i| i.wrapping_mul(31) as u8).collect();
             let src = write_temp(&dir, "plain.bin", &data);
@@ -488,7 +506,11 @@ mod tests {
 
             let out = dir.join("recovered.bin");
             let dec = decrypt_file(&container, PW, Some(&out)).unwrap();
-            assert_eq!(std::fs::read(&dec).unwrap(), data, "round-trip mismatch for {tag}");
+            assert_eq!(
+                std::fs::read(&dec).unwrap(),
+                data,
+                "round-trip mismatch for {tag}"
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -514,7 +536,10 @@ mod tests {
         let container = encrypt_file(&src, PW).unwrap();
 
         let err = decrypt_file(&container, "wrong passphrase", None).unwrap_err();
-        assert!(err.to_string().contains("authentication failed"), "got: {err}");
+        assert!(
+            err.to_string().contains("authentication failed"),
+            "got: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -531,7 +556,10 @@ mod tests {
         std::fs::write(&bad, &bytes).unwrap();
 
         let err = decrypt_file(&bad, PW, None).unwrap_err();
-        assert!(err.to_string().contains("authentication failed"), "got: {err}");
+        assert!(
+            err.to_string().contains("authentication failed"),
+            "got: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -547,7 +575,10 @@ mod tests {
         std::fs::write(&bad, &bytes).unwrap();
 
         let err = decrypt_file(&bad, PW, None).unwrap_err();
-        assert!(err.to_string().contains("authentication failed"), "got: {err}");
+        assert!(
+            err.to_string().contains("authentication failed"),
+            "got: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -582,7 +613,10 @@ mod tests {
         let container = encrypt_file(&src, PW).unwrap();
 
         crypto_erase(&container).unwrap();
-        assert!(!container.exists(), "container must be gone after crypto-erase");
+        assert!(
+            !container.exists(),
+            "container must be gone after crypto-erase"
+        );
         // The plaintext original is deliberately untouched by crypto_erase.
         assert!(src.exists());
         let _ = std::fs::remove_dir_all(&dir);

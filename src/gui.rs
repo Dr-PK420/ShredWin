@@ -3,47 +3,59 @@
 //! drop, dark titlebar. No UI framework — just CreateWindowExW, comctl32 v6
 //! via the manifest, and a 150 ms timer that drains job events.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
     COLORREF, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetStockObject, HGDIOBJ,
-    InvalidateRect, PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
-    BitBlt, HDC, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, OUT_DEFAULT_PRECIS,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetStockObject,
+    InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, GetFullPathNameW};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_RESERVED,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
-use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
 use windows_sys::Win32::UI::Shell::{
-    BROWSEINFOW, DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, SetWindowSubclass,
-    SHBrowseForFolderW, SHGetPathFromIDListW,
+    DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, SHBrowseForFolderW,
+    SHGetPathFromIDListW, SetWindowSubclass, Shell_NotifyIconW, BROWSEINFOW, NIF_ICON, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgItem, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT,
-    LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LoadCursorW, LoadIconW,
-    MessageBoxW, MSG, PeekMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowTextW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WNDCLASSEXW, CW_USEDEFAULT, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, GWLP_USERDATA, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MB_YESNO, SW_HIDE, SW_SHOW, SW_SHOWDEFAULT, WS_CHILD, WS_CAPTION,
-    WS_DISABLED, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL, WS_VISIBLE, WM_COMMAND, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_CLOSE, WM_DESTROY, WM_DRAWITEM, WM_DROPFILES, WM_ERASEBKGND, WM_MEASUREITEM,
-    WM_PAINT, WM_TIMER, WM_USER,
+    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetDlgItem, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PeekMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, CB_ADDSTRING,
+    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    GWLP_USERDATA, GWL_STYLE, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN,
+    LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, TPM_RIGHTBUTTON,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
+    WM_DROPFILES, WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WM_USER,
+    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_DISABLED, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 /// MAKEINTRESOURCEW (not exported by windows-sys 0.61): a resource id
@@ -84,6 +96,8 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
 const IDC_ARROW: u32 = 32512;
 const IDYES: i32 = 6;
+const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+const BM_CHECK: u32 = 0x00F1;
 
 // Control / timer IDs
 const IDC_LIST: i32 = 101;
@@ -105,9 +119,16 @@ const IDC_ENCRYPT: i32 = 116;
 const IDC_DECRYPT: i32 = 117;
 const IDC_CRYPTO_ERASE: i32 = 118;
 const IDC_ECO: i32 = 119;
+const IDC_SAVE_REPORT: i32 = 120;
 const IDT_TIMER: usize = 1;
 const IDT_RAM_TIMER: usize = 2;
 const IDI_ICON: i32 = 101; // winres IDI_ICON1
+
+// Tray icon plumbing
+const WM_TRAY: u32 = WM_USER + 10;
+const IDM_TRAY_SHOW: i32 = 1;
+const IDM_TRAY_EXIT: i32 = 2;
+const TRAY_UID: u32 = 1;
 
 // Sanitize dialog control ids / style bits
 const IDC_SND_LIST: i32 = 201;
@@ -176,6 +197,16 @@ struct State {
     /// called when the string actually changes (no repaint churn while idle).
     last_ram: String,
     last_status: String,
+    /// Byte-level tracking of the file currently in flight (progress inside a
+    /// single huge file + speed/ETA in the status line).
+    cur_name: String,
+    cur_target: u64,
+    bytes_at_start: u64,
+    started: Option<Instant>,
+    /// Last completed job's report, for the "Save Report…" button.
+    last_report: Option<crate::shred::Report>,
+    /// Per-drive-letter BitLocker probe cache (letter -> protected).
+    bitlocker: HashMap<u32, bool>,
 }
 
 unsafe impl Send for State {}
@@ -205,7 +236,14 @@ ECO / LOW-CPU MODE (checkbox) — keeps shredding polite:\n\
 • workers run at background priority and pace their writes\n\
 • CPU stays near 1-2% even on fast NVMe; shredding takes longer\n\n\
 METHOD — the overwrite pattern used when shredding:\n\
-• Zero is the fastest; DoD, Schneier and Gutmann use progressively more passes";
+• Zero is the fastest; DoD, Schneier and Gutmann use progressively more passes\n\
+\n\
+REPORT & HISTORY — audit trail of every run:\n\
+• Save Report… exports the last job's per-file report to a text file\n\
+• a one-line summary of every finished job is appended to\n\
+  %APPDATA%\\ShredWin\\history.log\n\n\
+TRAY — right-click the tray icon for Show / Exit.\n\n\
+Your method, Eco setting and window position are remembered between runs.";
     let t = to_wide(text);
     let title = to_wide("ShredWin Help");
     MessageBoxW(hwnd, t.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
@@ -290,7 +328,12 @@ unsafe extern "system" fn progress_subproc(
             ..Default::default()
         };
         let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         GetClientRect(hwnd, &mut rc);
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
@@ -316,7 +359,12 @@ unsafe extern "system" fn progress_subproc(
             let fill = CreateSolidBrush(C_SHRED_FILL);
             FillRect(
                 mdc,
-                &RECT { left: 1, top: 1, right: 1 + fill_w, bottom: h - 1 },
+                &RECT {
+                    left: 1,
+                    top: 1,
+                    right: 1 + fill_w,
+                    bottom: h - 1,
+                },
                 fill,
             );
             DeleteObject(fill as HGDIOBJ);
@@ -465,6 +513,10 @@ fn drain_events(st: &mut State) {
     // no matter how deep the queue is.
     let mut pending_status: Option<String> = None;
     let mut saw_file_done = false;
+    // `while let Some(j) = st.job.as_mut()` would hold the mutable borrow of
+    // `st` across the whole body, but the match arms below mutate other
+    // fields of `st` — so the borrow must stay scoped to the receive step.
+    #[allow(clippy::while_let_loop)]
     loop {
         // Scope the borrow of st.job so event handling can mutate st.
         let ev = match st.job.as_mut() {
@@ -476,16 +528,28 @@ fn drain_events(st: &mut State) {
         };
         use crate::shred::Event::*;
         match ev {
-            FileStart(p) => {
-                let name = p
+            FileStart { path, size } => {
+                let name = path
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| p.display().to_string());
-                pending_status = Some(name);
+                    .unwrap_or_else(|| path.display().to_string());
+                st.cur_name = name.clone();
+                st.cur_target = size;
+                st.bytes_at_start = st
+                    .job
+                    .as_ref()
+                    .map(|j| j.bytes.load(Ordering::Relaxed))
+                    .unwrap_or(0);
+                // With a known size the byte-progress line replaces the bare
+                // name; only stat failures fall back to showing just the name.
+                if size == 0 {
+                    pending_status = Some(name);
+                }
             }
             FileDone { .. } => {
                 st.done += 1;
                 saw_file_done = true;
+                st.cur_target = 0;
                 pending_status = None; // the counter wins over the file name
             }
             Log(msg) => pending_status = Some(msg),
@@ -498,12 +562,51 @@ fn drain_events(st: &mut State) {
     if saw_file_done {
         set_progress(st, st.done as i32, st.total.max(1) as i32);
     }
+    // Byte-level progress inside the file in flight: the 150 ms tick paces it
+    // to ~7 updates/sec. Single-file jobs get a byte-weighted bar (MiB units,
+    // i32-safe); multi-file jobs keep the file-count bar and gain a status line.
+    let mut byte_status: Option<String> = None;
+    if st.job.is_some() && !saw_file_done && st.cur_target > 0 {
+        let bytes_now = st
+            .job
+            .as_ref()
+            .map(|j| j.bytes.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        let delta = bytes_now.saturating_sub(st.bytes_at_start);
+        let pct = ((delta * 100) / st.cur_target).min(100);
+        let mut text = format!(
+            "{} — {} / {} ({}%)",
+            st.cur_name,
+            crate::shred::fmt_bytes(delta),
+            crate::shred::fmt_bytes(st.cur_target),
+            pct
+        );
+        if let Some(start) = st.started {
+            let secs = start.elapsed().as_secs_f64();
+            if secs >= 1.0 && bytes_now > 0 {
+                let rate = bytes_now as f64 / secs;
+                text.push_str(&format!(" · {}/s", crate::shred::fmt_bytes(rate as u64)));
+                if st.total == 1 {
+                    let remain = st.cur_target.saturating_sub(delta);
+                    text.push_str(&format!(" · ~{}", fmt_eta(remain as f64 / rate)));
+                }
+            }
+        }
+        if st.total == 1 {
+            set_progress(
+                st,
+                (delta >> 20) as i32,
+                (st.cur_target >> 20).max(1) as i32,
+            );
+        }
+        byte_status = Some(text);
+    }
     let status = match pending_status {
         Some(t) => Some(t),
         None if saw_file_done && st.total > 0 => {
             Some(format!("{} / {} files done", st.done, st.total))
         }
-        None => None,
+        None => byte_status,
     };
     if let Some(text) = status {
         set_status(st, &text);
@@ -519,6 +622,9 @@ fn drain_events(st: &mut State) {
             let _ = j.join.map(|h| h.join());
         }
         st.cancel = None;
+        st.cur_target = 0;
+        st.started = None;
+        st.last_report = Some(report.clone());
         let (ok, fail, bytes) = match &report {
             crate::shred::Report::Shred(r) => (r.ok_count(), r.fail_count(), r.bytes_written),
             crate::shred::Report::Free(r) => (r.temp_files, 0, r.bytes_written),
@@ -549,6 +655,7 @@ fn drain_events(st: &mut State) {
             }
         };
         set_status(st, &summary);
+        append_history(&summary);
     }
 }
 
@@ -562,13 +669,26 @@ fn start_shred(st: &mut State) {
     }
     let n = st.files.len();
     let method = selected_method(st);
-    let question = format!(
+    let mut question = format!(
         "Shred {n} file{} permanently?\n\nMethod: {}\n\nSSD/NVMe wear-leveling may remap the \
          physical pages behind a shredded file. For flash, combine with BitLocker, or use the \
          Sanitize button to firmware-erase the whole drive (NVMe only) for full assurance.",
         if n == 1 { "" } else { "s" },
         method.label(),
     );
+    // Encrypted-volume caveat: overwriting files on a BitLocker volume destroys
+    // the plaintext, but the underlying ciphertext blocks can survive controller
+    // remapping. Probe once per letter (cached) and warn only on a positive hit.
+    if let Some(letter) = st.files.iter().find_map(|p| drive_letter(p.as_path())) {
+        if bitlocker_protected(st, letter) {
+            question.push_str(&format!(
+                "\n\nWARNING: {} is BitLocker-protected. Overwriting files here may not \
+                 guarantee destruction of the physical blocks. Consider firmware-erasing \
+                 the whole volume (Sanitize) instead for full assurance.",
+                char::from_u32(letter).unwrap_or('?')
+            ));
+        }
+    }
     if !confirm(st, &question) {
         return;
     }
@@ -581,16 +701,15 @@ fn start_shred(st: &mut State) {
         low_cpu: eco_mode(st),
     };
     let files = crate::shred::collect_files(&st.files);
-    let dir_targets: Vec<std::path::PathBuf> = st
-        .files
-        .iter()
-        .filter(|p| p.is_dir())
-        .cloned()
-        .collect();
+    let dir_targets: Vec<std::path::PathBuf> =
+        st.files.iter().filter(|p| p.is_dir()).cloned().collect();
     let job = crate::shred::start_shred_job(files, dir_targets, cfg, None);
     st.cancel = Some(job.cancel.clone());
     st.total = job.total;
     st.done = 0;
+    st.cur_target = 0;
+    st.cur_name.clear();
+    st.started = Some(Instant::now());
     set_progress(st, 0, job.total.max(1) as i32);
     st.job = Some(job);
     unsafe {
@@ -628,6 +747,9 @@ fn start_wipe(st: &mut State) {
     st.cancel = Some(job.cancel.clone());
     st.total = 0;
     st.done = 0;
+    st.cur_target = 0;
+    st.cur_name.clear();
+    st.started = Some(Instant::now());
     set_progress(st, 0, 1);
     st.job = Some(job);
     unsafe {
@@ -645,7 +767,12 @@ fn volume_root(p: &std::path::Path) -> PathBuf {
     unsafe {
         let w = os_to_wide(p.as_os_str());
         let mut buf = [0u16; 600];
-        let len = GetFullPathNameW(w.as_ptr(), buf.len() as u32, buf.as_mut_ptr(), std::ptr::null_mut());
+        let len = GetFullPathNameW(
+            w.as_ptr(),
+            buf.len() as u32,
+            buf.as_mut_ptr(),
+            std::ptr::null_mut(),
+        );
         if len > 0 {
             let s = String::from_utf16_lossy(&buf[..len as usize]);
             if s.len() >= 3 && s.as_bytes()[1] == b':' {
@@ -654,6 +781,301 @@ fn volume_root(p: &std::path::Path) -> PathBuf {
         }
         PathBuf::from("C:\\")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Progress formatting, reports, history
+// ---------------------------------------------------------------------------
+
+fn fmt_eta(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "?".to_string();
+    }
+    if secs < 60.0 {
+        format!("{secs:.0}s")
+    } else if secs < 3600.0 {
+        format!("{:.0}m", secs / 60.0)
+    } else {
+        format!("{:.1}h", secs / 3600.0)
+    }
+}
+
+/// Drive letter of a path (b'C' in "C:\...") — used for the BitLocker probe.
+fn drive_letter(p: &std::path::Path) -> Option<u32> {
+    let s = p.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[1] == b':' {
+        Some(b[0].to_ascii_uppercase() as u32)
+    } else {
+        None
+    }
+}
+
+/// Cached BitLocker probe (manage-bde runs at most once per letter per session).
+fn bitlocker_protected(st: &mut State, letter: u32) -> bool {
+    if let Some(&v) = st.bitlocker.get(&letter) {
+        return v;
+    }
+    let v = crate::storage_info::is_bitlocker_protected(letter as u8);
+    st.bitlocker.insert(letter, v);
+    v
+}
+
+/// UTC timestamp "YYYY-MM-DD HH:MM:SS UTC" from epoch seconds (civil-from-days
+/// algorithm; no date crates — the zero-dependency rule holds).
+fn utc_stamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y0 + 1 } else { y0 };
+    let h = (secs % 86400) / 3600;
+    let mi = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC")
+}
+
+/// One-line audit trail: every finished job appends to
+/// %APPDATA%\ShredWin\history.log. Best-effort — failures are silent.
+fn append_history(line: &str) {
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return;
+    };
+    let dir = std::path::Path::new(&appdata).join("ShredWin");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("history.log"))
+    {
+        let _ = writeln!(f, "[{}] {}", utc_stamp(), line);
+    }
+}
+
+/// Full text of the last job's report for the Save Report dialog.
+fn format_report(report: &crate::shred::Report) -> String {
+    let mut out = String::new();
+    out.push_str("ShredWin report\n");
+    out.push_str(&format!("Generated: {}\n\n", utc_stamp()));
+    match report {
+        crate::shred::Report::Shred(r) => {
+            out.push_str(&format!(
+                "{} file(s) processed, {} written, {:.1}s elapsed\n\n",
+                r.results.len(),
+                crate::shred::fmt_bytes(r.bytes_written),
+                r.elapsed.as_secs_f64()
+            ));
+            for res in &r.results {
+                let status = if res.deleted {
+                    "deleted".to_string()
+                } else if res.reboot_scheduled {
+                    "locked — reboot-delete scheduled".to_string()
+                } else if res.error.is_some() {
+                    format!("FAILED: {}", res.error.as_deref().unwrap_or("unknown"))
+                } else {
+                    "not deleted".to_string()
+                };
+                out.push_str(&format!(
+                    "{} | {} logical, {} written, {} passes, {} streams | {}\n",
+                    res.path.display(),
+                    crate::shred::fmt_bytes(res.size),
+                    crate::shred::fmt_bytes(res.written),
+                    res.passes,
+                    res.streams,
+                    status
+                ));
+            }
+        }
+        crate::shred::Report::Free(r) => {
+            out.push_str(&format!(
+                "Free-space wipe\n{} written across {} temp file(s), {:.1}s elapsed{}\n",
+                crate::shred::fmt_bytes(r.bytes_written),
+                r.temp_files,
+                r.elapsed.as_secs_f64(),
+                if r.retrim {
+                    " — volume DSM retrim (TRIM) used"
+                } else {
+                    ""
+                }
+            ));
+        }
+    }
+    out
+}
+
+/// "Save Report…" — persist the last job's report to a user-chosen file.
+unsafe fn save_report_dialog(st: &mut State) {
+    let Some(report) = st.last_report.clone() else {
+        set_status(st, "No report yet — run a shred or wipe first.");
+        return;
+    };
+    let mut buf = [0u16; 1024];
+    let title = to_wide("Save shred report");
+    let def_ext = to_wide("txt");
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = st.hwnd;
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.lpstrDefExt = def_ext.as_ptr();
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+    if GetSaveFileNameW(&mut ofn) == FALSE {
+        return;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if end == 0 {
+        return;
+    }
+    let path = String::from_utf16_lossy(&buf[..end]);
+    match std::fs::write(&path, format_report(&report)) {
+        Ok(()) => set_status(st, &format!("Report saved to {path}")),
+        Err(e) => set_status(st, &format!("Save failed: {e}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings persistence (HKCU\Software\ShredWin)
+// ---------------------------------------------------------------------------
+
+fn open_settings_key(write: bool) -> Option<HKEY> {
+    let sub = to_wide("Software\\ShredWin");
+    let mut key: HKEY = std::ptr::null_mut();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_RESERVED,
+            if write { KEY_WRITE } else { KEY_READ },
+            std::ptr::null_mut(),
+            &mut key,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc == 0 {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+fn settings_set_dword(key: HKEY, name: &str, value: u32) {
+    let name_w = to_wide(name);
+    let bytes = value.to_le_bytes();
+    unsafe {
+        RegSetValueExW(
+            key,
+            name_w.as_ptr(),
+            0,
+            REG_DWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        );
+    }
+}
+
+fn settings_get_dword(key: HKEY, name: &str) -> Option<u32> {
+    let name_w = to_wide(name);
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let mut vtype: u32 = 0;
+    let rc = unsafe {
+        RegQueryValueExW(
+            key,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut vtype,
+            &mut value as *mut u32 as *mut u8,
+            &mut size,
+        )
+    };
+    if rc == 0 && vtype == REG_DWORD {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// (method index, eco flag, window x/y) — all optional, registry-free startup.
+fn load_settings() -> (Option<u32>, Option<bool>, Option<(i32, i32)>) {
+    let Some(key) = open_settings_key(false) else {
+        return (None, None, None);
+    };
+    let method = settings_get_dword(key, "Method");
+    let eco = settings_get_dword(key, "Eco").map(|v| v != 0);
+    let x = settings_get_dword(key, "WinX").map(|v| v as i32);
+    let y = settings_get_dword(key, "WinY").map(|v| v as i32);
+    unsafe {
+        RegCloseKey(key);
+    }
+    let pos = match (x, y) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ => None,
+    };
+    (method.filter(|m| *m <= 3), eco, pos)
+}
+
+fn save_settings(st: &State) {
+    let method = unsafe { SendMessageW(st.combo, CB_GETCURSEL, 0, 0) }.max(0) as u32;
+    let eco = eco_mode(st) as u32;
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        GetWindowRect(st.hwnd, &mut r);
+    }
+    if let Some(key) = open_settings_key(true) {
+        settings_set_dword(key, "Method", method);
+        settings_set_dword(key, "Eco", eco);
+        settings_set_dword(key, "WinX", r.left as u32);
+        settings_set_dword(key, "WinY", r.top as u32);
+        unsafe {
+            RegCloseKey(key);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tray icon (right-click menu: Show / Exit)
+// ---------------------------------------------------------------------------
+
+unsafe fn add_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = LoadIconW(std::ptr::null_mut(), mi_resource(IDI_ICON));
+    let tip = to_wide("ShredWin");
+    let n = tip.len().min(127);
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
 // ---------------------------------------------------------------------------
@@ -737,10 +1159,25 @@ unsafe fn pick_folder(st: &mut State) {
 
 /// Fill + border + centered label for an owner-drawn dark button. Shared by
 /// the main window and the sanitize dialog.
-unsafe fn paint_button(hdc: HDC, r: RECT, pressed: bool, danger: bool, title: &[u16], font: HGDIOBJ) {
+unsafe fn paint_button(
+    hdc: HDC,
+    r: RECT,
+    pressed: bool,
+    danger: bool,
+    title: &[u16],
+    font: HGDIOBJ,
+) {
     let (fill, border) = if danger {
-        if pressed { (C_SHRED_PRESSED, C_SHRED_BORDER) } else { (C_SHRED, C_SHRED_BORDER) }
-    } else if pressed { (C_BTN_PRESSED, C_BTN_BORDER) } else { (C_BTN, C_BTN_BORDER) };
+        if pressed {
+            (C_SHRED_PRESSED, C_SHRED_BORDER)
+        } else {
+            (C_SHRED, C_SHRED_BORDER)
+        }
+    } else if pressed {
+        (C_BTN_PRESSED, C_BTN_BORDER)
+    } else {
+        (C_BTN, C_BTN_BORDER)
+    };
     let inner = RECT {
         left: r.left + 1,
         top: r.top + 1,
@@ -751,7 +1188,16 @@ unsafe fn paint_button(hdc: HDC, r: RECT, pressed: bool, danger: bool, title: &[
     FillRect(hdc, &inner, brush);
     DeleteObject(brush as HGDIOBJ);
     let bbrush = CreateSolidBrush(border);
-    FrameRect(hdc, &RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, bbrush);
+    FrameRect(
+        hdc,
+        &RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        },
+        bbrush,
+    );
     DeleteObject(bbrush as HGDIOBJ);
     let old = SelectObject(hdc, font);
     SetBkMode(hdc, BK_MODE_TRANSPARENT);
@@ -800,7 +1246,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
             if CRYPTO_BUSY.load(Ordering::Relaxed)
                 && matches!(
                     id,
-                    IDC_SHRED | IDC_WIPE | IDC_SANITIZE | IDC_ENCRYPT | IDC_DECRYPT | IDC_CRYPTO_ERASE
+                    IDC_SHRED
+                        | IDC_WIPE
+                        | IDC_SANITIZE
+                        | IDC_ENCRYPT
+                        | IDC_DECRYPT
+                        | IDC_CRYPTO_ERASE
                 )
             {
                 if let Some(st) = st {
@@ -858,9 +1309,40 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
                         gui_crypto_erase(st);
                         handled = true;
                     }
+                    IDC_SAVE_REPORT => {
+                        save_report_dialog(st);
+                        handled = true;
+                    }
+                    IDM_TRAY_SHOW => {
+                        ShowWindow(hwnd, SW_RESTORE);
+                        SetForegroundWindow(hwnd);
+                        handled = true;
+                    }
+                    IDM_TRAY_EXIT => {
+                        DestroyWindow(hwnd);
+                        handled = true;
+                    }
                     _ => {}
                 }
             }
+        }
+        WM_TRAY => {
+            // Right-click the tray icon: popup menu (Show / Exit).
+            if wp as u32 == WM_RBUTTONUP && st.is_some() {
+                let menu = CreatePopupMenu();
+                if !menu.is_null() {
+                    let show = to_wide("Show ShredWin");
+                    let exit = to_wide("Exit");
+                    AppendMenuW(menu, MF_STRING, IDM_TRAY_SHOW as usize, show.as_ptr());
+                    AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT as usize, exit.as_ptr());
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    SetForegroundWindow(hwnd);
+                    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+                    DestroyMenu(menu);
+                }
+            }
+            handled = true;
         }
         WM_TIMER => {
             if let Some(st) = st {
@@ -885,8 +1367,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
             let is_list = st.as_ref().is_some_and(|s| dis.hwndItem == s.list);
             let r = if is_list {
                 let mut pts = [
-                    POINT { x: dis.rcItem.left, y: dis.rcItem.top },
-                    POINT { x: dis.rcItem.right, y: dis.rcItem.bottom },
+                    POINT {
+                        x: dis.rcItem.left,
+                        y: dis.rcItem.top,
+                    },
+                    POINT {
+                        x: dis.rcItem.right,
+                        y: dis.rcItem.bottom,
+                    },
                 ];
                 unsafe {
                     windows_sys::Win32::Graphics::Gdi::MapWindowPoints(
@@ -915,7 +1403,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
                     paint_button(hdc, r, pressed, danger, &title, st.font);
                 }
             } else {
-                let bg = if dis.itemID % 2 == 1 { C_LIST_ALT } else { C_LIST_BG };
+                let bg = if dis.itemID % 2 == 1 {
+                    C_LIST_ALT
+                } else {
+                    C_LIST_BG
+                };
                 let brush = CreateSolidBrush(bg);
                 FillRect(hdc, &r, brush);
                 DeleteObject(brush as HGDIOBJ);
@@ -986,6 +1478,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
         WM_DESTROY => {
             KillTimer(hwnd, IDT_TIMER);
             KillTimer(hwnd, IDT_RAM_TIMER);
+            remove_tray_icon(hwnd);
+            if let Some(st) = st {
+                save_settings(st);
+            }
             PostQuitMessage(0);
             result = 0;
             handled = true;
@@ -1005,6 +1501,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
 // ---------------------------------------------------------------------------
 
 pub fn run(paths: &[PathBuf]) {
+    // Startup housekeeping: a force-killed wipe leaves `.shredwin_*.tmp`
+    // files on volume roots; sweep them once at launch (best-effort, silent).
+    crate::win32fs::sweep_wipe_temps();
+
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let class_name = to_wide("ShredWinMain");
@@ -1039,13 +1539,16 @@ pub fn run(paths: &[PathBuf]) {
         let h = wr.bottom - wr.top;
 
         let title = to_wide("ShredWin");
+        // Restore the last window position (registry); fall back to default.
+        let (saved_method, saved_eco, saved_pos) = load_settings();
+        let (px, py) = saved_pos.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
         let hwnd = CreateWindowExW(
             WS_EX_WINDOWEDGE,
             class_name.as_ptr(),
             title.as_ptr(),
             base_style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            px,
+            py,
             w,
             h,
             std::ptr::null_mut(),
@@ -1104,6 +1607,12 @@ pub fn run(paths: &[PathBuf]) {
             total: 0,
             last_ram: String::new(),
             last_status: String::new(),
+            cur_name: String::new(),
+            cur_target: 0,
+            bytes_at_start: 0,
+            started: None,
+            last_report: None,
+            bitlocker: HashMap::new(),
         });
         let state_ptr: *mut State = Box::leak(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -1201,7 +1710,7 @@ pub fn run(paths: &[PathBuf]) {
             let t = to_wide(m.label());
             SendMessageW(s.combo, CB_ADDSTRING, 0, t.as_ptr() as isize);
         }
-        SendMessageW(s.combo, CB_SETCURSEL, 1, 0);
+        SendMessageW(s.combo, CB_SETCURSEL, saved_method.unwrap_or(1) as usize, 0);
 
         s.status = label("Ready", 316, 344, 232, IDC_STATUS);
 
@@ -1232,7 +1741,8 @@ pub fn run(paths: &[PathBuf]) {
         button("Crypto-erase…", IDC_CRYPTO_ERASE, 364, 478, 184, 38);
 
         // Eco / Low-CPU mode checkbox (themed via the v6 manifest; colored
-        // by WM_CTLCOLORBTN in the window proc).
+        // by WM_CTLCOLORBTN in the window proc). Width leaves room for the
+        // Save Report button on the same row.
         let eco_text = to_wide("Eco / Low-CPU mode");
         s.eco = CreateWindowExW(
             0,
@@ -1241,13 +1751,17 @@ pub fn run(paths: &[PathBuf]) {
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
             12,
             520,
-            300,
+            236,
             22,
             hwnd,
             IDC_ECO as HANDLE,
             hinst,
             std::ptr::null_mut(),
         );
+        if saved_eco == Some(true) {
+            SendMessageW(s.eco, BM_CHECK, 0, 0);
+        }
+        button("Save Report…", IDC_SAVE_REPORT, 400, 520, 148, 22);
 
         // font pass
         for id in [
@@ -1264,6 +1778,7 @@ pub fn run(paths: &[PathBuf]) {
             IDC_DECRYPT,
             IDC_CRYPTO_ERASE,
             IDC_ECO,
+            IDC_SAVE_REPORT,
         ] {
             let child = GetDlgItem(hwnd, id);
             if !child.is_null() {
@@ -1290,6 +1805,11 @@ pub fn run(paths: &[PathBuf]) {
         ShowWindow(hwnd, SW_SHOWDEFAULT);
         UpdateWindow(hwnd);
 
+        // Tray icon: right-click menu (Show / Exit). Closing the window quits
+        // and removes the icon; while running, the icon offers one-click
+        // restore when the window is minimized or buried.
+        add_tray_icon(hwnd);
+
         // Live RAM readout: 500 ms tick, always on (the 150 ms job timer
         // also refreshes it while a shred/wipe runs).
         SetTimer(hwnd, IDT_RAM_TIMER, 500, None);
@@ -1297,7 +1817,13 @@ pub fn run(paths: &[PathBuf]) {
 
         // message loop
         let mut msg: MSG = std::mem::zeroed();
-        while windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        while windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(
+            &mut msg,
+            std::ptr::null_mut(),
+            0,
+            0,
+        ) > 0
+        {
             DispatchMessageW(&msg);
         }
     }
@@ -1408,10 +1934,19 @@ fn sync_action_combo(st: &mut SndState) {
     unsafe {
         SendMessageW(st.combo, CB_SETCURSEL, 0, 0);
     }
-    let model = if d.model.is_empty() { "(unknown model)".to_string() } else { d.model.clone() };
+    let model = if d.model.is_empty() {
+        "(unknown model)".to_string()
+    } else {
+        d.model.clone()
+    };
     set_snd_status(
         st,
-        &format!("PhysicalDrive{} · {} · capabilities: {}", d.number, model, d.caps.describe()),
+        &format!(
+            "PhysicalDrive{} · {} · capabilities: {}",
+            d.number,
+            model,
+            d.caps.describe()
+        ),
     );
 }
 
@@ -1561,12 +2096,22 @@ unsafe fn sanitize_dialog_run(
     RegisterClassExW(&wc);
 
     // Client area 560 x 416, centered on the parent.
-    let mut wr = RECT { left: 0, top: 0, right: 560, bottom: 416 };
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: 560,
+        bottom: 416,
+    };
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     AdjustWindowRectEx(&mut wr, style, 0, 0);
     let dw = wr.right - wr.left;
     let dh = wr.bottom - wr.top;
-    let mut pr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut pr = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
     GetWindowRect(parent, &mut pr);
     let x = (pr.left + pr.right) / 2 - dw / 2;
     let y = (pr.top + pr.bottom) / 2 - dh / 2;
@@ -1761,9 +2306,18 @@ unsafe fn sanitize_dialog_run(
     UpdateWindow(dlg);
 
     // Nested modal loop (the parent window is disabled by the caller).
+    // `done` is flipped by the dialog proc through the raw pointer, which
+    // clippy cannot see, so the immutable-condition lint is a false positive.
+    #[allow(clippy::while_immutable_condition)]
     while !(*st_ptr).done {
         let mut msg: MSG = std::mem::zeroed();
-        if windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) <= 0 {
+        if windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(
+            &mut msg,
+            std::ptr::null_mut(),
+            0,
+            0,
+        ) <= 0
+        {
             break;
         }
         DispatchMessageW(&msg);
@@ -1804,7 +2358,12 @@ fn open_sanitize_dialog(parent: HWND) {
             Err(e) => (format!("sanitize failed: {e}"), false),
         };
         let m = to_wide(&msg);
-        let flags = MB_OK | if ok { MB_ICONINFORMATION } else { MB_ICONWARNING };
+        let flags = MB_OK
+            | if ok {
+                MB_ICONINFORMATION
+            } else {
+                MB_ICONWARNING
+            };
         unsafe {
             MessageBoxW(
                 parent,
@@ -1842,7 +2401,12 @@ fn file_label(p: &std::path::Path) -> String {
 
 unsafe fn show_crypto_result(hwnd: HWND, title: &str, msg: &str, ok: bool) {
     let m = to_wide(msg);
-    let flags = MB_OK | if ok { MB_ICONINFORMATION } else { MB_ICONWARNING };
+    let flags = MB_OK
+        | if ok {
+            MB_ICONINFORMATION
+        } else {
+            MB_ICONWARNING
+        };
     MessageBoxW(hwnd, m.as_ptr(), to_wide(title).as_ptr(), flags);
 }
 
@@ -1872,7 +2436,10 @@ unsafe fn gui_encrypt(st: &mut State) {
     let mut ok = 0usize;
     let mut errors: Vec<String> = Vec::new();
     for (i, f) in files.iter().enumerate() {
-        set_status(st, &format!("Encrypting {} / {} — {}", i + 1, n, file_label(f)));
+        set_status(
+            st,
+            &format!("Encrypting {} / {} — {}", i + 1, n, file_label(f)),
+        );
         set_progress(st, i as i32, n as i32);
         pump_messages();
         match crate::crypto::encrypt_file(f, &pw) {
@@ -1921,7 +2488,10 @@ unsafe fn gui_decrypt(st: &mut State) {
     let mut skipped = 0usize;
     let mut errors: Vec<String> = Vec::new();
     for (i, f) in files.iter().enumerate() {
-        set_status(st, &format!("Decrypting {} / {} — {}", i + 1, n, file_label(f)));
+        set_status(
+            st,
+            &format!("Decrypting {} / {} — {}", i + 1, n, file_label(f)),
+        );
         set_progress(st, i as i32, n as i32);
         pump_messages();
         if !crate::crypto::is_container(f) || crate::crypto::plain_path(f).exists() {
@@ -1937,7 +2507,9 @@ unsafe fn gui_decrypt(st: &mut State) {
     set_progress(st, n as i32, n as i32);
     let mut summary = format!("Done — {ok} decrypted");
     if skipped > 0 {
-        summary.push_str(&format!(", {skipped} skipped (not a container, or output exists)"));
+        summary.push_str(&format!(
+            ", {skipped} skipped (not a container, or output exists)"
+        ));
     }
     if !errors.is_empty() {
         summary.push_str(&format!(", {} failed", errors.len()));
@@ -1975,7 +2547,10 @@ unsafe fn gui_crypto_erase(st: &mut State) {
     let mut ok = 0usize;
     let mut errors: Vec<String> = Vec::new();
     for (i, f) in files.iter().enumerate() {
-        set_status(st, &format!("Erasing {} / {} — {}", i + 1, n, file_label(f)));
+        set_status(
+            st,
+            &format!("Erasing {} / {} — {}", i + 1, n, file_label(f)),
+        );
         set_progress(st, i as i32, n as i32);
         pump_messages();
         match crate::crypto::crypto_erase(f) {
@@ -2341,6 +2916,9 @@ unsafe fn passphrase_dialog(
     UpdateWindow(dlg);
 
     // Nested modal loop (the parent window is disabled by the caller).
+    // `done` is flipped by the dialog proc through the raw pointer, which
+    // clippy cannot see, so the immutable-condition lint is a false positive.
+    #[allow(clippy::while_immutable_condition)]
     while !(*st_ptr).done {
         let mut msg: MSG = std::mem::zeroed();
         if windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(

@@ -5,6 +5,7 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::crypto;
@@ -16,7 +17,7 @@ use crate::shred::{
 };
 use crate::storage_info::{self, DriveKind};
 
-const VERSION: &str = "1.1.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ---------------------------------------------------------------------------
 // Mode detection
@@ -52,6 +53,7 @@ pub fn detect_cli(args: &[OsString]) -> bool {
                 | "uninstall-context-menu"
                 | "uninstall"
                 | "help"
+                | "selftest"
         ) {
             return true;
         }
@@ -67,7 +69,10 @@ pub fn detect_cli(args: &[OsString]) -> bool {
         // First bare token anywhere with --cli present.
         if !s.starts_with('-')
             && args.iter().any(|x| x.to_string_lossy() == "--cli")
-            && i == args.iter().position(|x| !x.to_string_lossy().starts_with('-')).unwrap_or(usize::MAX)
+            && i == args
+                .iter()
+                .position(|x| !x.to_string_lossy().starts_with('-'))
+                .unwrap_or(usize::MAX)
         {
             return true;
         }
@@ -93,6 +98,10 @@ enum Cmd {
     Help,
     /// GUI-style launch forced headless via --cli (shred bare paths).
     Paths,
+    /// `--selftest`: crypto round-trip + erase + zero-pass shred + temp sweep.
+    SelfTest,
+    /// `--schedule HH:MM`: register a daily scheduled shred task.
+    Schedule,
 }
 
 struct Parsed {
@@ -109,6 +118,8 @@ struct Parsed {
     drive: Option<u32>,
     action: Option<SanitizeAction>,
     passphrase: Option<String>,
+    /// `--schedule` time value ("HH:MM" or "off" to remove the task).
+    schedule_time: Option<String>,
 }
 
 enum Tok {
@@ -135,6 +146,7 @@ fn parse(args: &[OsString]) -> Parsed {
         drive: None,
         action: None,
         passphrase: None,
+        schedule_time: None,
     };
 
     let mut toks: Vec<Tok> = Vec::new();
@@ -176,6 +188,14 @@ fn parse(args: &[OsString]) -> Parsed {
                     p.cmd = Cmd::UninstallMenu
                 }
                 "help" => p.cmd = Cmd::Help,
+                "--selftest" | "selftest" => p.cmd = Cmd::SelfTest,
+                "--schedule" | "--sched" => {
+                    p.cmd = Cmd::Schedule;
+                    if let Some(v) = value(&i, &toks) {
+                        p.schedule_time = Some(v);
+                        i += 1;
+                    }
+                }
                 "-f" | "--force" | "-y" | "--yes" => p.force = true,
                 "--reboot" | "--schedule-reboot" => p.reboot = true,
                 "--no-verify" => p.verify = false,
@@ -239,6 +259,7 @@ fn parse(args: &[OsString]) -> Parsed {
                         | "uninstall-context-menu"
                         | "uninstall"
                         | "help"
+                        | "selftest"
                 );
             if is_cmd && p.cmd == Cmd::Paths {
                 p.cmd = match s.as_str() {
@@ -252,6 +273,7 @@ fn parse(args: &[OsString]) -> Parsed {
                     "install-context-menu" | "install" => Cmd::InstallMenu,
                     "uninstall-context-menu" | "uninstall" => Cmd::UninstallMenu,
                     "help" => Cmd::Help,
+                    "selftest" => Cmd::SelfTest,
                     _ => Cmd::Paths,
                 };
             } else {
@@ -286,6 +308,9 @@ Usage:
   shredwin.exe crypto-erase <paths...>  overwrite + delete .swenc files (IRREVERSIBLE)
   shredwin.exe install-context-menu     register "Shred Permanently" (elevated)
   shredwin.exe uninstall-context-menu   remove the registration
+  shredwin.exe --selftest               verify crypto, shred and sweep primitives
+  shredwin.exe --schedule 02:30 <paths> shred targets daily at 02:30 (task)
+  shredwin.exe --schedule off           remove the scheduled task
   shredwin.exe --cli shred <paths...>   headless shred of bare paths
   shredwin.exe --shred <paths...>       flag-style shred
   shredwin.exe --wipe-free <path>       flag-style free-space wipe
@@ -307,6 +332,10 @@ Options:
   --passphrase <pw>                     encryption passphrase (prompted if omitted;
                                         a passphrase starting with '-' cannot be
                                         passed this way — enter it at the prompt)
+  --schedule HH:MM                      register a daily shred task (elevated);
+                                        --schedule off removes it
+  --selftest                            built-in verification of the crypto,
+                                        shred and wipe-temp-sweep primitives
   -h, --help                            this help
   -V, --version                         version
 
@@ -328,14 +357,14 @@ Examples:
 fn print_drive_line(d: &storage_info::DriveInfo) {
     let l = d.letter as char;
     let note = match d.kind {
-        DriveKind::Ssd if d.trim => format!(
+        DriveKind::Ssd if d.trim => {
             "SSD + TRIM → 1-pass random overwrite is safe (wear-leveling may remap \
-             physical pages; --force-multipass keeps full passes)"
-        ),
-        DriveKind::Ssd => format!(
-            "SSD without TRIM → 1-pass random overwrite (no page deallocation hint; \
-             --force-multipass keeps full passes)"
-        ),
+         physical pages; --force-multipass keeps full passes)"
+                .to_string()
+        }
+        DriveKind::Ssd => "SSD without TRIM → 1-pass random overwrite (no page deallocation hint; \
+         --force-multipass keeps full passes)"
+            .to_string(),
         DriveKind::Hdd => "HDD → full multi-pass".to_string(),
         DriveKind::Unknown => {
             println!("Target drive {l}: type not reported");
@@ -418,28 +447,24 @@ impl Bar {
     }
 
     fn draw(&mut self, done: usize, total: usize, label: &str, written: u64) {
-        let filled = if total > 0 {
-            (done * self.width) / total
-        } else {
-            0
-        };
+        let filled = (done * self.width).checked_div(total).unwrap_or(0);
         let mut bar = String::with_capacity(self.width + 24);
         bar.push('[');
         for i in 0..self.width {
             bar.push(if i < filled { '█' } else { '░' });
         }
         bar.push(']');
-        let pct = if total > 0 {
-            (done * 100) / total
-        } else {
-            0
-        };
+        let pct = (done * 100).checked_div(total).unwrap_or(0);
         let rate = self.speed(written);
         let line = format!(
             "\r{bar} {pct:>3}% {done}/{total} {}  {}{}        ",
             shred::fmt_bytes(written),
             label,
-            if rate.is_empty() { String::new() } else { format!(" {rate}") }
+            if rate.is_empty() {
+                String::new()
+            } else {
+                format!(" {rate}")
+            }
         );
         let mut out = io::stdout();
         let _ = out.write_all(line.as_bytes());
@@ -470,8 +495,8 @@ fn drain_shred(mut job: shred::Job, _label: &str) -> i32 {
         // Batch the queue so the bar only redraws at ~20 Hz.
         match job.rx.recv_timeout(Duration::from_millis(50)) {
             Ok(ev) => match ev {
-                Event::FileStart(p) => {
-                    current = truncate_path(&p, 42);
+                Event::FileStart { path, .. } => {
+                    current = truncate_path(&path, 42);
                     bar.draw(done, job.total, &current, written);
                 }
                 Event::FileDone { result, .. } => {
@@ -498,7 +523,11 @@ fn drain_shred(mut job: shred::Job, _label: &str) -> i32 {
                             );
                             for res in &r.results {
                                 if !res.ok() {
-                                    println!("  FAIL {} — {}", res.path.display(), res.error.as_deref().unwrap_or("?"));
+                                    println!(
+                                        "  FAIL {} — {}",
+                                        res.path.display(),
+                                        res.error.as_deref().unwrap_or("?")
+                                    );
                                 } else if res.locked || res.reboot_scheduled {
                                     println!(
                                         "  reboot-delete: {} (locked{})",
@@ -531,13 +560,7 @@ fn drain_shred(mut job: shred::Job, _label: &str) -> i32 {
                         println!("  worker panicked");
                         return 1;
                     }
-                    return if cancelled || (failures > 0 && done == failures) {
-                        1
-                    } else if failures > 0 {
-                        1
-                    } else {
-                        0
-                    };
+                    return if cancelled || failures > 0 { 1 } else { 0 };
                 }
             },
             Err(_) => {
@@ -635,11 +658,7 @@ fn run_shred_core(
             plain.push(t.clone());
         }
     }
-    let dir_targets: Vec<PathBuf> = plain
-        .iter()
-        .filter(|t| t.is_dir())
-        .cloned()
-        .collect();
+    let dir_targets: Vec<PathBuf> = plain.iter().filter(|t| t.is_dir()).cloned().collect();
     let mut all: Vec<PathBuf> = plain;
     if let Some(b) = routed {
         for x in b {
@@ -674,11 +693,9 @@ fn run_shred_core(
     print_drive_line(&drive);
     print_ssd_disclaimer();
 
-    if !force {
-        if !confirm("\nShred all of the above permanently?") {
-            println!("Aborted.");
-            return 0;
-        }
+    if !force && !confirm("\nShred all of the above permanently?") {
+        println!("Aborted.");
+        return 0;
     }
 
     let job = start_shred_job(files, dir_targets, cfg.clone(), threads);
@@ -731,7 +748,11 @@ fn run_wipe_free(p: &Parsed) -> i32 {
         force_zerofill: p.force_zerofill,
         low_cpu: p.low_cpu,
     };
-    println!("Free-space wipe: {} — method {}", root.display(), cfg.method.label());
+    println!(
+        "Free-space wipe: {} — method {}",
+        root.display(),
+        cfg.method.label()
+    );
     let drive = storage_info::for_path(&root);
     match (drive.kind, drive.trim) {
         (DriveKind::Ssd, true) if !p.force_zerofill => println!(
@@ -741,7 +762,11 @@ fn run_wipe_free(p: &Parsed) -> i32 {
         (DriveKind::Ssd, false) | (DriveKind::Ssd, true) => println!(
             "  drive {}: SSD{} → zero-fill temp files",
             drive.letter as char,
-            if drive.trim { " (TRIM bypassed by --force-zerofill)" } else { " without TRIM" }
+            if drive.trim {
+                " (TRIM bypassed by --force-zerofill)"
+            } else {
+                " without TRIM"
+            }
         ),
         _ => {}
     }
@@ -761,7 +786,9 @@ fn run_wipe_free(p: &Parsed) -> i32 {
 fn run_sanitize(p: &Parsed) -> i32 {
     let drives = sanitize::list();
     if drives.is_empty() {
-        eprintln!("No physical drives could be opened — ShredWin needs administrator rights for this.");
+        eprintln!(
+            "No physical drives could be opened — ShredWin needs administrator rights for this."
+        );
         return 1;
     }
     println!("Physical drives:");
@@ -833,10 +860,18 @@ fn run_sanitize(p: &Parsed) -> i32 {
         return 2;
     }
 
-    let model = if drv.model.is_empty() { "(unknown model)".to_string() } else { drv.model.clone() };
+    let model = if drv.model.is_empty() {
+        "(unknown model)".to_string()
+    } else {
+        drv.model.clone()
+    };
     let kind_note = match action {
-        SanitizeAction::CryptoScramble => "Crypto Scramble destroys the media encryption key — near-instant and unrecoverable.",
-        SanitizeAction::BlockErase => "Block Erase instructs the drive to erase all user data blocks internally.",
+        SanitizeAction::CryptoScramble => {
+            "Crypto Scramble destroys the media encryption key — near-instant and unrecoverable."
+        }
+        SanitizeAction::BlockErase => {
+            "Block Erase instructs the drive to erase all user data blocks internally."
+        }
     };
     println!();
     println!("================================================================");
@@ -936,19 +971,13 @@ fn resolve_passphrase(p: &Parsed, confirm: bool) -> Option<String> {
         }
         return Some(pw.clone());
     }
-    let first = match read_passphrase_hidden("Passphrase: ") {
-        Some(s) => s,
-        None => return None,
-    };
+    let first = read_passphrase_hidden("Passphrase: ")?;
     if first.is_empty() {
         eprintln!("Passphrase must not be empty.");
         return None;
     }
     if confirm {
-        let second = match read_passphrase_hidden("Repeat passphrase: ") {
-            Some(s) => s,
-            None => return None,
-        };
+        let second = read_passphrase_hidden("Repeat passphrase: ")?;
         if second != first {
             eprintln!("Passphrases do not match.");
             return None;
@@ -979,7 +1008,10 @@ fn run_encrypt(p: &Parsed) -> i32 {
         eprintln!("No files found for the given paths.");
         return 2;
     }
-    let todo: Vec<PathBuf> = files.into_iter().filter(|f| !crypto::is_container(f)).collect();
+    let todo: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|f| !crypto::is_container(f))
+        .collect();
     if todo.is_empty() {
         println!("Everything given is already a .swenc container — nothing to encrypt.");
         return 0;
@@ -1021,7 +1053,10 @@ fn run_decrypt(p: &Parsed) -> i32 {
         return 2;
     }
     let files = shred::collect_files(&p.paths);
-    let todo: Vec<PathBuf> = files.into_iter().filter(|f| crypto::is_container(f)).collect();
+    let todo: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|f| crypto::is_container(f))
+        .collect();
     if todo.is_empty() {
         println!("No .swenc containers found for the given paths.");
         return 0;
@@ -1042,7 +1077,11 @@ fn run_decrypt(p: &Parsed) -> i32 {
         let out = expected_plain(f);
         if out.exists() {
             skipped += 1;
-            eprintln!("  skipped {}: output already exists ({})", f.display(), out.display());
+            eprintln!(
+                "  skipped {}: output already exists ({})",
+                f.display(),
+                out.display()
+            );
             continue;
         }
         match crypto::decrypt_file(f, &passphrase, None) {
@@ -1077,7 +1116,10 @@ fn run_crypto_erase(p: &Parsed) -> i32 {
     println!("================================================================");
     println!("  WARNING — IRREVERSIBLE CRYPTO-ERASE");
     println!("================================================================");
-    println!("  {} file(s) will be overwritten with random data and deleted.", files.len());
+    println!(
+        "  {} file(s) will be overwritten with random data and deleted.",
+        files.len()
+    );
     println!("  For .swenc containers this removes the ciphertext for good;");
     println!("  for plain files it is total, unrecoverable destruction.");
     println!("================================================================");
@@ -1104,6 +1146,224 @@ fn run_crypto_erase(p: &Parsed) -> i32 {
         1
     } else {
         0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// --selftest: end-to-end verification of the destructive primitives
+// ---------------------------------------------------------------------------
+
+fn run_selftest() -> i32 {
+    println!("ShredWin self-test {VERSION}");
+    println!();
+    let dir = std::env::temp_dir().join(format!("shredwin-selftest-{}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("FAIL  setup: cannot create {} ({e})", dir.display());
+        return 1;
+    }
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let pw = "shredwin-selftest-passphrase";
+
+    // 1. Crypto round-trip: encrypt -> decrypt -> bytes match.
+    let src = dir.join("selftest-secret.txt");
+    let restored = dir.join("selftest-restored.txt");
+    let rt = std::fs::write(&src, b"ShredWin self-test payload 0123456789")
+        .and_then(|_| crypto::encrypt_file(&src, pw))
+        .and_then(|enc| crypto::decrypt_file(&enc, pw, Some(&restored)))
+        .and_then(|out| match (std::fs::read(&src), std::fs::read(&out)) {
+            (Ok(a), Ok(b)) if a == b => Ok(()),
+            (Ok(_), Ok(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "round-trip bytes differ",
+            )),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        });
+    match rt {
+        Ok(_) => {
+            passed += 1;
+            println!("PASS  crypto round-trip (encrypt -> decrypt -> bytes match)");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("FAIL  crypto round-trip: {e}");
+        }
+    }
+
+    // 2. A wrong passphrase must fail authentication.
+    let bad = crypto::encrypt_file(&src, pw).and_then(|enc| {
+        match crypto::decrypt_file(&enc, "wrong-passphrase", None) {
+            Err(_) => Ok(()),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wrong passphrase was accepted",
+            )),
+        }
+    });
+    match bad {
+        Ok(_) => {
+            passed += 1;
+            println!("PASS  wrong passphrase rejected");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("FAIL  wrong passphrase rejected: {e}");
+        }
+    }
+
+    // 3. Crypto-erase overwrites + deletes the container.
+    let enc = crypto::encrypt_file(&src, pw);
+    let erased = match &enc {
+        Ok(p) => crypto::crypto_erase(p).is_ok() && !p.exists(),
+        Err(_) => false,
+    };
+    if erased {
+        passed += 1;
+        println!("PASS  crypto-erase (container overwritten + deleted)");
+    } else {
+        failed += 1;
+        println!("FAIL  crypto-erase");
+    }
+
+    // 4. Zero-pass shred deletes the file.
+    let victim = dir.join("selftest-shred.txt");
+    let _ = std::fs::write(&victim, b"shred me");
+    let cfg = ShredConfig {
+        method: Method::Zero,
+        schedule_reboot: false,
+        verify: true,
+        force_multipass: true,
+        force_zerofill: false,
+        low_cpu: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let res = shred::shred_one(&victim, &cfg, &cancel, &|_| {});
+    if res.deleted && res.error.is_none() {
+        passed += 1;
+        println!("PASS  zero-pass shred (file overwritten + deleted)");
+    } else {
+        failed += 1;
+        println!(
+            "FAIL  zero-pass shred: deleted={} error={:?}",
+            res.deleted, res.error
+        );
+    }
+
+    // 5. Stale wipe-temp sweep: plant a fake leftover at the C:\ root and
+    //    confirm the sweep removes it. Skipped when the root is not writable
+    //    (self-test run without elevation).
+    let planted = Path::new("C:\\.shredwin_0000000000000000.tmp");
+    if std::fs::write(planted, b"x").is_ok() {
+        crate::win32fs::sweep_wipe_temps();
+        if !planted.exists() {
+            passed += 1;
+            println!("PASS  wipe-temp sweep (planted leftover removed)");
+        } else {
+            failed += 1;
+            println!("FAIL  wipe-temp sweep (planted leftover survived)");
+            let _ = std::fs::remove_file(planted);
+        }
+    } else {
+        println!("SKIP  wipe-temp sweep (C:\\ root not writable — run elevated to test)");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    println!();
+    if failed == 0 {
+        println!("{passed} passed, 0 failed.");
+        0
+    } else {
+        println!("{passed} passed, {failed} failed.");
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// --schedule HH:MM: daily scheduled shred via Task Scheduler
+// ---------------------------------------------------------------------------
+
+fn run_schedule(p: &Parsed) -> i32 {
+    const TASK: &str = "ShredWin Scheduled";
+    let Some(t) = p.schedule_time.clone() else {
+        eprintln!("--schedule needs a time: --schedule 02:30");
+        return 2;
+    };
+    let lower = t.to_ascii_lowercase();
+    if lower == "off" || lower == "delete" || lower == "remove" {
+        let out = std::process::Command::new("schtasks")
+            .args(["/Delete", "/F", "/TN", TASK])
+            .output();
+        return match out {
+            Ok(o) if o.status.success() => {
+                println!("Removed scheduled task \"{TASK}\".");
+                0
+            }
+            Ok(o) => {
+                eprintln!(
+                    "schtasks failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+                1
+            }
+            Err(e) => {
+                eprintln!("could not run schtasks: {e}");
+                1
+            }
+        };
+    }
+    // Validate HH:MM (24-hour).
+    let (hh, mm) = match t.split_once(':') {
+        Some((a, b)) => (a.trim().parse::<u32>().ok(), b.trim().parse::<u32>().ok()),
+        None => (None, None),
+    };
+    if !(hh.is_some_and(|h| h <= 23) && mm.is_some_and(|m| m <= 59)) {
+        eprintln!("invalid time '{t}' — expected HH:MM (24-hour), e.g. 02:30");
+        return 2;
+    }
+    if p.paths.is_empty() {
+        eprintln!("--schedule needs at least one target path to shred daily");
+        return 2;
+    }
+    for path in &p.paths {
+        if !path.exists() {
+            eprintln!("target does not exist: {}", path.display());
+            return 2;
+        }
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("could not resolve the executable path");
+        return 1;
+    };
+    let mut tr = format!("\"{}\" --cli --yes", exe.display());
+    for path in &p.paths {
+        tr.push_str(&format!(" \"{}\"", path.display()));
+    }
+    let out = std::process::Command::new("schtasks")
+        .args([
+            "/Create", "/F", "/TN", TASK, "/SC", "DAILY", "/ST", &t, "/RL", "HIGHEST", "/TR", &tr,
+        ])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            println!("Scheduled: \"{TASK}\" shreds your targets daily at {t}.");
+            for path in &p.paths {
+                println!("  target: {}", path.display());
+            }
+            println!("Remove with:  shredwin --schedule off");
+            0
+        }
+        Ok(o) => {
+            eprintln!(
+                "schtasks failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            eprintln!("(creating the task needs elevation — run ShredWin as administrator)");
+            1
+        }
+        Err(e) => {
+            eprintln!("could not run schtasks: {e}");
+            1
+        }
     }
 }
 
@@ -1135,6 +1395,8 @@ pub fn run(args: &[OsString]) -> i32 {
         Cmd::Encrypt => run_encrypt(&p),
         Cmd::Decrypt => run_decrypt(&p),
         Cmd::CryptoErase => run_crypto_erase(&p),
+        Cmd::SelfTest => run_selftest(),
+        Cmd::Schedule => run_schedule(&p),
         Cmd::InstallMenu => match menu::install_context_menu() {
             Ok(()) => {
                 menu::set_menu_pref_installed(true);

@@ -193,7 +193,7 @@ fn try_create_file(w: &[u16], access: u32) -> Option<HANDLE> {
             access,
             0x3, // FILE_SHARE_READ | FILE_SHARE_WRITE
             std::ptr::null(),
-            3,   // OPEN_EXISTING
+            3,    // OPEN_EXISTING
             0x80, // FILE_ATTRIBUTE_NORMAL
             std::ptr::null_mut(),
         )
@@ -338,7 +338,11 @@ pub fn list() -> Vec<PhysicalDrive> {
 pub fn format_drive(d: &PhysicalDrive) -> String {
     match d.protocol {
         Protocol::Nvme => {
-            let model = if d.model.is_empty() { "(unknown model)".into() } else { d.model.clone() };
+            let model = if d.model.is_empty() {
+                "(unknown model)".into()
+            } else {
+                d.model.clone()
+            };
             format!(
                 "Drive {}: NVMe · {} · sanitize: {}",
                 d.number,
@@ -349,7 +353,11 @@ pub fn format_drive(d: &PhysicalDrive) -> String {
         Protocol::NotNvme => format!(
             "Drive {}: not NVMe (SATA/ATA){}",
             d.number,
-            if d.model.is_empty() { String::new() } else { format!(" · {}", d.model) }
+            if d.model.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", d.model)
+            }
         ),
     }
 }

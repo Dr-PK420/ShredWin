@@ -20,12 +20,43 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, GetDiskFreeSpaceExW};
-use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY, DEVICE_SEEK_PENALTY_DESCRIPTOR,
-    DEVICE_TRIM_DESCRIPTOR, PropertyStandardQuery, StorageDeviceSeekPenaltyProperty,
-    StorageDeviceTrimProperty,
+    PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, StorageDeviceTrimProperty,
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, DEVICE_TRIM_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY,
+    STORAGE_PROPERTY_QUERY,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
+
+// ---------------------------------------------------------------------------
+// BitLocker awareness
+// ---------------------------------------------------------------------------
+
+/// Best-effort BitLocker probe for one volume letter (b'C'..=b'Z').
+///
+/// runs `manage-bde -status <L>:` and looks for the "Protection Status" line.
+/// Fail-safe: anything unexpected (command missing, non-English output, no
+/// handle) returns false so we never cry wolf — the shred confirmation only
+/// adds the encrypted-volume caveat when protection is positively detected.
+pub fn is_bitlocker_protected(letter: u8) -> bool {
+    let drive = format!("{}:", (letter as char).to_ascii_uppercase());
+    let out = std::process::Command::new("manage-bde")
+        .args(["-status", &drive])
+        .output();
+    let Ok(out) = out else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("Protection Status") {
+            let v = v.trim();
+            return v.eq_ignore_ascii_case("On") || v.contains("Protection On");
+        }
+    }
+    false
+}
 
 // ---------------------------------------------------------------------------
 // Drive classification
@@ -62,7 +93,11 @@ impl DriveInfo {
 }
 
 fn unknown(letter: u8) -> DriveInfo {
-    DriveInfo { letter, kind: DriveKind::Unknown, trim: false }
+    DriveInfo {
+        letter,
+        kind: DriveKind::Unknown,
+        trim: false,
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -78,7 +113,7 @@ fn last_error() -> io::Error {
 pub fn drive_letter(path: &Path) -> Option<u8> {
     let s = path.to_string_lossy();
     let s = s.strip_prefix("\\\\?\\UNC\\").unwrap_or(&s);
-    let s = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+    let s = s.strip_prefix("\\\\?\\").unwrap_or(s);
     let b = s.as_bytes();
     if b.len() >= 2 && b[1] == b':' {
         Some(b[0].to_ascii_uppercase())
@@ -99,7 +134,11 @@ static CACHE: [Mutex<Option<DriveInfo>>; 26] = [const { Mutex::new(None) }; 26];
 pub fn for_path(path: &Path) -> DriveInfo {
     match drive_letter(path) {
         Some(l) => for_drive(l),
-        None => DriveInfo { letter: 0, kind: DriveKind::Unknown, trim: false },
+        None => DriveInfo {
+            letter: 0,
+            kind: DriveKind::Unknown,
+            trim: false,
+        },
     }
 }
 
@@ -146,7 +185,11 @@ fn probe(letter: u8) -> DriveInfo {
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0u8; 1],
     };
-    let mut seek = DEVICE_SEEK_PENALTY_DESCRIPTOR { Version: 0, Size: 0, IncursSeekPenalty: false };
+    let mut seek = DEVICE_SEEK_PENALTY_DESCRIPTOR {
+        Version: 0,
+        Size: 0,
+        IncursSeekPenalty: false,
+    };
     let ok = unsafe {
         DeviceIoControl(
             handle,
@@ -160,7 +203,11 @@ fn probe(letter: u8) -> DriveInfo {
         )
     };
     if ok != 0 {
-        info.kind = if seek.IncursSeekPenalty { DriveKind::Hdd } else { DriveKind::Ssd };
+        info.kind = if seek.IncursSeekPenalty {
+            DriveKind::Hdd
+        } else {
+            DriveKind::Ssd
+        };
     }
 
     // TRIM support descriptor.
@@ -169,7 +216,11 @@ fn probe(letter: u8) -> DriveInfo {
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0u8; 1],
     };
-    let mut trim = DEVICE_TRIM_DESCRIPTOR { Version: 0, Size: 0, TrimEnabled: false };
+    let mut trim = DEVICE_TRIM_DESCRIPTOR {
+        Version: 0,
+        Size: 0,
+        TrimEnabled: false,
+    };
     let ok = unsafe {
         DeviceIoControl(
             handle,
@@ -246,7 +297,10 @@ fn block_bytes(b: &DsmParameterBlock) -> Vec<u8> {
 /// support answer INVALID_PARAMETER / ERROR_INVALID_FUNCTION).
 pub fn retrim_volume(root: &Path) -> io::Result<u64> {
     let letter = drive_letter(root).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "no drive letter in volume root")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no drive letter in volume root",
+        )
     })?;
     let vol = format!("\\\\.\\{}:", letter as char);
     let vw = wide(&vol);
@@ -254,7 +308,7 @@ pub fn retrim_volume(root: &Path) -> io::Result<u64> {
         CreateFileW(
             vw.as_ptr(),
             0x8010_0000, // GENERIC_READ | GENERIC_WRITE — the volume manager
-                         // rejects DSM trims on a read-only volume handle
+            // rejects DSM trims on a read-only volume handle
             0x0000_0007, // share R|W|D
             std::ptr::null_mut(),
             3, // OPEN_EXISTING
@@ -283,7 +337,10 @@ pub fn retrim_volume(root: &Path) -> io::Result<u64> {
             return Err(last_error());
         }
         if total == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "zero-size volume"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "zero-size volume",
+            ));
         }
 
         // Range parameters. The DeviceDsmAction_Query data set is
@@ -304,7 +361,10 @@ pub fn retrim_volume(root: &Path) -> io::Result<u64> {
             let mut ranges: Vec<RangeDescriptor> = Vec::with_capacity(batch);
             while offset < total && ranges.len() < batch {
                 let len = chunk.min(total - offset);
-                ranges.push(RangeDescriptor { RangeOffset: offset, RangeLength: len });
+                ranges.push(RangeDescriptor {
+                    RangeOffset: offset,
+                    RangeLength: len,
+                });
                 offset += len;
             }
             let mut buf = block_bytes(&DsmParameterBlock {

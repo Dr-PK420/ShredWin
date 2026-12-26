@@ -197,17 +197,15 @@ pub struct FreeSpaceReport {
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// One logical file about to be shredded.
-    FileStart(PathBuf),
+    /// One logical file about to be shredded, with its logical size so the
+    /// UI can show byte-level progress inside a single huge file.
+    FileStart { path: PathBuf, size: u64 },
     /// One logical file finished (ok or error).
     FileDone { result: FileResult },
     /// Human-readable progress note (free-space writes, ADS, etc).
     Log(String),
     /// Whole job finished.
-    Finished {
-        report: Report,
-        cancelled: bool,
-    },
+    Finished { report: Report, cancelled: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +219,10 @@ pub struct Job {
     pub cancel: Arc<AtomicBool>,
     pub join: Option<JoinHandle<()>>,
     pub total: usize,
+    /// Running total of written bytes across all worker threads. Poll it for
+    /// speed/ETA and per-file byte progress; workers add `res.written` after
+    /// each file completes, so it lags at file granularity by design.
+    pub bytes: Arc<AtomicU64>,
 }
 
 /// Per-file destruction pipeline: attributes -> truncate -> writer passes ->
@@ -284,7 +286,8 @@ pub fn shred_one(
                         if pids.is_empty() {
                             res.error = Some(format!("open failed: {e}"));
                         } else {
-                            res.error = Some(format!("locked ({} pids), open failed: {e}", pids.len()));
+                            res.error =
+                                Some(format!("locked ({} pids), open failed: {e}", pids.len()));
                         }
                     }
                 }
@@ -324,11 +327,14 @@ pub fn shred_one(
     // the freshly overwritten clusters (best-effort, before delete/churn).
     if drive.trim {
         if let Err(e) = writer.trim_file_level() {
-            on_log(format!("file-level trim failed for {}: {e}", path.display()));
+            on_log(format!(
+                "file-level trim failed for {}: {e}",
+                path.display()
+            ));
         }
     }
 
-    let _ = drop(writer);
+    drop(writer);
     res.written += written;
     res.passes = passes.len() as u32;
 
@@ -372,9 +378,8 @@ pub fn shred_one(
 
     // ---- MFT rename churn (re-allocate the MFT record) ----
     let churn = passes.len() + 2;
-    match win32fs::mft_rename_churn(path, churn) {
-        Ok(n) => res.renames = n,
-        Err(_) => {}
+    if let Ok(n) = win32fs::mft_rename_churn(path, churn) {
+        res.renames = n;
     }
 
     // ---- delete ----
@@ -400,7 +405,7 @@ pub fn shred_one(
     }
 
     if failed_pass.is_some() {
-        res.error = Some(format!("aborted during pass write"));
+        res.error = Some("aborted during pass write".to_string());
     }
 
     // ---- restore attributes if we only failed midway ----
@@ -532,6 +537,7 @@ pub fn start_shred_job(
     let idx_counter = Arc::new(AtomicUsize::new(0));
     let done_counter = Arc::new(AtomicUsize::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
+    let job_bytes = bytes.clone(); // exposed on the Job for UI progress polls
     let results: Arc<Mutex<Vec<FileResult>>> = Arc::new(Mutex::new(Vec::new()));
 
     for _ in 0..nthreads.max(1) {
@@ -565,7 +571,11 @@ pub fn start_shred_job(
                         break;
                     }
                     let path = &files[i];
-                    let _ = tx_w.send(Event::FileStart(path.clone()));
+                    let size = win32fs::file_size(path).unwrap_or(0);
+                    let _ = tx_w.send(Event::FileStart {
+                        path: path.clone(),
+                        size,
+                    });
                     let res = shred_one(path, &cfg, &cancel, &log);
                     bytes.fetch_add(res.written, Ordering::Relaxed);
                     results.lock().unwrap().push(res.clone());
@@ -600,12 +610,9 @@ pub fn start_shred_job(
             let cancelled = cancel_sup.load(Ordering::Relaxed);
             if !cancelled {
                 // Deepest targets first so child folders vanish before parents.
-                let mut dirs: Vec<PathBuf> = dir_targets
-                    .iter()
-                    .filter(|d| d.is_dir())
-                    .cloned()
-                    .collect();
-                dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+                let mut dirs: Vec<PathBuf> =
+                    dir_targets.iter().filter(|d| d.is_dir()).cloned().collect();
+                dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
                 for d in &dirs {
                     remove_empty_tree(d);
                 }
@@ -626,6 +633,7 @@ pub fn start_shred_job(
         cancel,
         join: Some(join),
         total,
+        bytes: job_bytes,
     }
 }
 
@@ -729,13 +737,12 @@ pub fn wipe_free_space(root: &Path, cfg: &ShredConfig, cancel: &AtomicBool, tx: 
         };
         let mut written_in_file = 0u64;
         let mut failed = false;
-        'outer: for pass_i in 0..passes.len() {
+        'outer: for fill in passes.iter().copied() {
             // Reset to start of file each pass.
             if file.seek(std::io::SeekFrom::Start(0)).is_err() {
                 failed = true;
                 break;
             }
-            let fill = passes[pass_i];
             let buf: Vec<u8> = match fill {
                 FillKind::Zero => vec![0u8; 1 << 22],
                 FillKind::Ones => vec![0xFFu8; 1 << 22],
@@ -845,6 +852,7 @@ pub fn start_free_space_job(root: PathBuf, cfg: ShredConfig) -> Job {
         cancel,
         join: Some(join),
         total: 0,
+        bytes: Arc::new(AtomicU64::new(0)), // wipe reports via Log events
     }
 }
 

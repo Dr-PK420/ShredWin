@@ -6,9 +6,9 @@
 use std::io;
 
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
-    REG_DWORD, REG_OPTION_RESERVED, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
+    REG_OPTION_RESERVED, REG_SZ, REG_VALUE_TYPE,
 };
 
 const MENU_NAME: &str = "Shred Permanently";
@@ -62,10 +62,7 @@ fn open_key(root: HKEY, sub: &str, write: bool) -> io::Result<HKEY> {
 /// Write a named REG_SZ value.
 fn set_value(key: HKEY, name: &str, value: &str) -> io::Result<()> {
     let data_w = to_wide(value);
-    let bytes: Vec<u8> = data_w
-        .iter()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
+    let bytes: Vec<u8> = data_w.iter().flat_map(|u| u.to_le_bytes()).collect();
     let name_w = to_wide(name);
     let rc = unsafe {
         RegSetValueExW(
@@ -177,7 +174,9 @@ fn get_string(root: HKEY, sub: &str, name: &str) -> Option<String> {
         };
         if rc == 0 {
             let units: Vec<u16> = buf
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .filter_map(|c| {
                     let u = u16::from_le_bytes([c[0], c[1]]);
                     (u != 0).then_some(u)

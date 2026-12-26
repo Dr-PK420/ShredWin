@@ -36,10 +36,11 @@ fn main() {
     // Re-registers when the verbs are missing or point at a stale path (the
     // exe was copied/moved), unless the user removed them on purpose.
     win32fs::detach_console();
-    if !menu::registration_current() && menu::menu_pref_installed() {
-        if menu::install_context_menu().is_ok() {
-            let _ = menu::set_menu_pref_installed(true);
-        }
+    if !menu::registration_current()
+        && menu::menu_pref_installed()
+        && menu::install_context_menu().is_ok()
+    {
+        menu::set_menu_pref_installed(true);
     }
 
     let paths: Vec<PathBuf> = args

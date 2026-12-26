@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use windows_sys::core::PCWSTR;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
-use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindFirstStreamW, FindNextStreamW, FlushFileBuffers, GetDiskFreeSpaceExW,
     GetFileAttributesW, GetFileSizeEx, GetFileType, MoveFileExW, ReadFile, SetEndOfFile,
@@ -519,14 +521,17 @@ impl ShredWriter {
         if self.size == 0 {
             return Ok(());
         }
-        use windows_sys::Win32::System::IO::DeviceIoControl;
         use windows_sys::Win32::System::Ioctl::{
             FILE_LEVEL_TRIM, FILE_LEVEL_TRIM_RANGE, FSCTL_FILE_LEVEL_TRIM,
         };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
         let t = FILE_LEVEL_TRIM {
             Key: 0,
             NumRanges: 1,
-            Ranges: [FILE_LEVEL_TRIM_RANGE { Offset: 0, Length: self.size }],
+            Ranges: [FILE_LEVEL_TRIM_RANGE {
+                Offset: 0,
+                Length: self.size,
+            }],
         };
         let mut ret = 0u32;
         ok(unsafe {
@@ -608,7 +613,8 @@ pub fn set_attributes(path: &Path, attrs: u32) -> io::Result<()> {
 /// Strip READONLY/HIDDEN/SYSTEM so the file can be opened and deleted.
 pub fn strip_defensive_attributes(path: &Path) -> io::Result<u32> {
     let orig = get_attributes(path)?;
-    let stripped = orig & !(FILE_ATTRIBUTE_READONLY_F | FILE_ATTRIBUTE_SYSTEM_F | FILE_ATTRIBUTE_HIDDEN_F);
+    let stripped =
+        orig & !(FILE_ATTRIBUTE_READONLY_F | FILE_ATTRIBUTE_SYSTEM_F | FILE_ATTRIBUTE_HIDDEN_F);
     if stripped != orig {
         set_attributes(path, stripped)?;
     }
@@ -692,13 +698,7 @@ pub fn mft_rename_churn(path: &Path, times: usize) -> io::Result<usize> {
 /// Schedule pre-boot deletion (MOVEFILE_DELAY_UNTIL_REBOOT).
 pub fn schedule_reboot_delete(path: &Path) -> io::Result<()> {
     let wp = WidePath::new(path);
-    ok(unsafe {
-        MoveFileExW(
-            wp.pcwstr(),
-            std::ptr::null(),
-            MOVEFILE_DELAY_UNTIL_REBOOT_F,
-        )
-    })
+    ok(unsafe { MoveFileExW(wp.pcwstr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT_F) })
 }
 
 // ---------------------------------------------------------------------------
@@ -743,9 +743,8 @@ pub fn enumerate_streams(path: &Path) -> io::Result<Vec<String>> {
             streams.push(name);
         }
 
-        let more = unsafe {
-            FindNextStreamW(handle, &mut info as *mut FindStreamData as *mut c_void)
-        };
+        let more =
+            unsafe { FindNextStreamW(handle, &mut info as *mut FindStreamData as *mut c_void) };
         if more == 0 {
             break;
         }
@@ -778,14 +777,7 @@ pub fn free_space_bytes(path: &Path) -> io::Result<u64> {
     let mut free_avail = 0u64;
     let mut total = 0u64;
     let mut free_user = 0u64;
-    ok(unsafe {
-        GetDiskFreeSpaceExW(
-            wp.pcwstr(),
-            &mut free_user,
-            &mut total,
-            &mut free_avail,
-        )
-    })?;
+    ok(unsafe { GetDiskFreeSpaceExW(wp.pcwstr(), &mut free_user, &mut total, &mut free_avail) })?;
     Ok(free_avail)
 }
 
@@ -829,6 +821,34 @@ static RM_SESSION_KEY_INIT: AtomicU32 = AtomicU32::new(0);
 const RM_ERROR_MORE_DATA: i32 = 234; // ERROR_MORE_DATA
 
 /// PIDs currently holding the file open (best effort; empty on failure).
+/// Remove stale free-space wipe temp files (`.shredwin_*.tmp` on volume roots)
+/// left behind when a wipe was force-killed mid-run. Only plain files whose
+/// name matches the wipe's exact naming scheme are touched; directories and
+/// anything else are skipped. Returns how many files were removed.
+pub fn sweep_wipe_temps() -> usize {
+    let mut removed = 0usize;
+    for letter in b'A'..=b'Z' {
+        let root = format!("{}:\\", letter as char);
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue; // no such drive, no media, or access denied — skip fast
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let looks_like_wipe_temp = name.len() > ".shredwin_.tmp".len()
+                && name.starts_with(".shredwin_")
+                && name.ends_with(".tmp");
+            if !looks_like_wipe_temp {
+                continue;
+            }
+            let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
+            if is_file && std::fs::remove_file(e.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 pub fn locking_processes(path: &Path) -> Vec<u32> {
     let wp = WidePath::new(path);
 
@@ -917,7 +937,7 @@ pub fn locking_processes(path: &Path) -> Vec<u32> {
 
 /// True when this process owns/attached a console.
 pub fn has_console() -> bool {
-    unsafe { GetConsoleWindow() != std::ptr::null_mut() }
+    unsafe { !GetConsoleWindow().is_null() }
 }
 
 /// Detach from the console so GUI launches leave no terminal behind.
