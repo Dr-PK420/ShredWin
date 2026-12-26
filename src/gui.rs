@@ -32,16 +32,18 @@ use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CreateWindowExW, DefWindowProcW,
-    DispatchMessageW, GetClientRect, GetDlgItem, GetWindow, GetWindowLongPtrW, KillTimer,
-    LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETITEMHEIGHT,
-    LoadCursorW, LoadIconW, MessageBoxW, MSG, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetTimer, SetWindowTextW, SetWindowLongPtrW, ShowWindow, WNDCLASSEXW, CW_USEDEFAULT, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
-    SW_SHOWDEFAULT, WS_CHILD, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
-    WS_VSCROLL, WS_VISIBLE,
-    WM_COMMAND, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_DROPFILES,
-    WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_TIMER, WM_USER,
+    AdjustWindowRectEx, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgItem, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT,
+    LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LoadCursorW, LoadIconW,
+    MessageBoxW, MSG, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowTextW, SetWindowLongPtrW, ShowWindow, WNDCLASSEXW, CW_USEDEFAULT, CS_HREDRAW, CS_VREDRAW,
+    GWL_STYLE, GWLP_USERDATA, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, SW_SHOW,
+    SW_SHOWDEFAULT, WS_CHILD, WS_CAPTION, WS_DISABLED, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL, WS_VISIBLE, WM_COMMAND, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_CLOSE, WM_DESTROY, WM_DRAWITEM, WM_DROPFILES, WM_ERASEBKGND, WM_MEASUREITEM,
+    WM_PAINT, WM_TIMER, WM_USER,
 };
 
 /// MAKEINTRESOURCEW (not exported by windows-sys 0.61): a resource id
@@ -98,9 +100,19 @@ const IDC_CANCEL: i32 = 111;
 const IDC_DRIVE_BADGE: i32 = 112;
 const IDC_RAM: i32 = 113;
 const IDC_HELP: i32 = 114;
+const IDC_SANITIZE: i32 = 115;
 const IDT_TIMER: usize = 1;
 const IDT_RAM_TIMER: usize = 2;
 const IDI_ICON: i32 = 101; // winres IDI_ICON1
+
+// Sanitize dialog control ids / style bits
+const IDC_SND_LIST: i32 = 201;
+const IDC_SND_COMBO: i32 = 202;
+const IDC_SND_EDIT: i32 = 203;
+const IDC_SND_STATUS: i32 = 204;
+const IDC_SND_GO: i32 = 205;
+const IDC_SND_CANCEL: i32 = 206;
+const ES_AUTOHSCROLL: u32 = 0x0080;
 
 // Dark palette
 const C_BG: COLORREF = gdi_rgb(32, 32, 32);
@@ -157,6 +169,9 @@ unsafe fn show_help(hwnd: HWND) {
 WIPE FREE SPACE — makes files you already deleted unrecoverable:\n\
 • overwrites all free space on the drive, filling it until nearly full\n\
 • on SSDs with TRIM support it sends trim commands instead of writing zeros\n\n\
+SANITIZE — erases a whole physical drive via its own firmware (NVMe only):\n\
+• destroys every partition and every file on the drive — unrecoverable\n\
+• type SANITIZE to confirm; it continues inside the drive after the dialog closes\n\n\
 METHOD — the overwrite pattern used when shredding:\n\
 • Zero is the fastest; DoD, Schneier and Gutmann use progressively more passes";
     let t = to_wide(text);
@@ -645,6 +660,38 @@ unsafe fn pick_folder(st: &mut State) {
     CoTaskMemFree(pidl as *const c_void);
 }
 
+/// Fill + border + centered label for an owner-drawn dark button. Shared by
+/// the main window and the sanitize dialog.
+unsafe fn paint_button(hdc: HDC, r: RECT, pressed: bool, danger: bool, title: &[u16], font: HGDIOBJ) {
+    let (fill, border) = if danger {
+        if pressed { (C_SHRED_PRESSED, C_SHRED_BORDER) } else { (C_SHRED, C_SHRED_BORDER) }
+    } else if pressed { (C_BTN_PRESSED, C_BTN_BORDER) } else { (C_BTN, C_BTN_BORDER) };
+    let inner = RECT {
+        left: r.left + 1,
+        top: r.top + 1,
+        right: r.right - 1,
+        bottom: r.bottom - 1,
+    };
+    let brush = CreateSolidBrush(fill);
+    FillRect(hdc, &inner, brush);
+    DeleteObject(brush as HGDIOBJ);
+    let bbrush = CreateSolidBrush(border);
+    FrameRect(hdc, &RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, bbrush);
+    DeleteObject(bbrush as HGDIOBJ);
+    let old = SelectObject(hdc, font);
+    SetBkMode(hdc, BK_MODE_TRANSPARENT);
+    SetTextColor(hdc, C_TEXT);
+    let mut tr = r;
+    DrawTextW(
+        hdc,
+        title.as_ptr(),
+        title.len() as i32,
+        &mut tr,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    SelectObject(hdc, old);
+}
+
 // ---------------------------------------------------------------------------
 // Window proc
 // ---------------------------------------------------------------------------
@@ -708,6 +755,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
                         show_help(hwnd);
                         handled = true;
                     }
+                    IDC_SANITIZE => {
+                        open_sanitize_dialog(hwnd);
+                        handled = true;
+                    }
                     _ => {}
                 }
             }
@@ -757,36 +808,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
             };
             if !is_list {
                 let pressed = dis.itemState & ODS_SELECTED != 0;
-                let is_shred = dis.hwndItem == GetDlgItem(hwnd, IDC_SHRED);
-                let (fill, border) = if is_shred {
-                    if pressed { (C_SHRED_PRESSED, C_SHRED_BORDER) } else { (C_SHRED, C_SHRED_BORDER) }
-                } else if pressed { (C_BTN_PRESSED, C_BTN_BORDER) } else { (C_BTN, C_BTN_BORDER) };
-                let inner = RECT {
-                    left: r.left + 1,
-                    top: r.top + 1,
-                    right: r.right - 1,
-                    bottom: r.bottom - 1,
-                };
-                let brush = CreateSolidBrush(fill);
-                FillRect(hdc, &inner, brush);
-                DeleteObject(brush as HGDIOBJ);
-                let bbrush = CreateSolidBrush(border);
-                FrameRect(hdc, &RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, bbrush);
-                DeleteObject(bbrush as HGDIOBJ);
+                let danger = dis.hwndItem == GetDlgItem(hwnd, IDC_SHRED)
+                    || dis.hwndItem == GetDlgItem(hwnd, IDC_SANITIZE);
                 if let Some(st) = st {
-                    let old = SelectObject(hdc, st.font);
-                    SetBkMode(hdc, BK_MODE_TRANSPARENT);
-                    SetTextColor(hdc, C_TEXT);
                     let title = window_text(dis.hwndItem);
-                    let mut tr = r;
-                    DrawTextW(
-                        hdc,
-                        title.as_ptr(),
-                        title.len() as i32,
-                        &mut tr,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                    );
-                    SelectObject(hdc, old);
+                    paint_button(hdc, r, pressed, danger, &title, st.font);
                 }
             } else {
                 let bg = if dis.itemID % 2 == 1 { C_LIST_ALT } else { C_LIST_BG };
@@ -888,11 +914,11 @@ pub fn run(paths: &[PathBuf]) {
         };
         RegisterClassExW(&wc);
 
-        // Client area 520 x 480.
+        // Client area 560 x 480.
         let mut wr = RECT {
             left: 0,
             top: 0,
-            right: 520,
+            right: 560,
             bottom: 480,
         };
         let base_style = WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX;
@@ -1005,8 +1031,8 @@ pub fn run(paths: &[PathBuf]) {
         };
 
         label("Targets", 12, 8, 90, 0);
-        s.badge = label("—", 100, 8, 290, IDC_DRIVE_BADGE);
-        s.ram = label("RAM —", 396, 8, 112, IDC_RAM);
+        s.badge = label("—", 100, 8, 324, IDC_DRIVE_BADGE);
+        s.ram = label("RAM —", 436, 8, 112, IDC_RAM);
         s.list = CreateWindowExW(
             0,
             to_wide("LISTBOX").as_ptr(),
@@ -1021,7 +1047,7 @@ pub fn run(paths: &[PathBuf]) {
                 | LBS_HASSTRINGS,
             12,
             30,
-            496,
+            536,
             260,
             hwnd,
             IDC_LIST as HANDLE,
@@ -1030,11 +1056,11 @@ pub fn run(paths: &[PathBuf]) {
         );
         SendMessageW(s.list, LB_SETITEMHEIGHT, 0, 22);
 
-        button("Add Files", IDC_ADD_FILES, 12, 298, 114, 32);
-        button("Add Folder", IDC_ADD_FOLDER, 132, 298, 130, 32);
-        button("Remove", IDC_REMOVE, 268, 298, 102, 32);
-        button("Clear", IDC_CLEAR, 376, 298, 90, 32);
-        button("?", IDC_HELP, 472, 298, 36, 32);
+        button("Add Files", IDC_ADD_FILES, 12, 298, 122, 32);
+        button("Add Folder", IDC_ADD_FOLDER, 142, 298, 136, 32);
+        button("Remove", IDC_REMOVE, 286, 298, 106, 32);
+        button("Clear", IDC_CLEAR, 400, 298, 98, 32);
+        button("?", IDC_HELP, 506, 298, 38, 32);
 
         label("Method", 12, 344, 60, 0);
         s.combo = CreateWindowExW(
@@ -1062,7 +1088,7 @@ pub fn run(paths: &[PathBuf]) {
         }
         SendMessageW(s.combo, CB_SETCURSEL, 1, 0);
 
-        s.status = label("Ready", 316, 344, 192, IDC_STATUS);
+        s.status = label("Ready", 316, 344, 232, IDC_STATUS);
 
         s.progress = CreateWindowExW(
             0,
@@ -1071,7 +1097,7 @@ pub fn run(paths: &[PathBuf]) {
             WS_CHILD | WS_VISIBLE,
             12,
             382,
-            496,
+            536,
             16,
             hwnd,
             IDC_PROGRESS as HANDLE,
@@ -1082,9 +1108,10 @@ pub fn run(paths: &[PathBuf]) {
         SendMessageW(s.progress, PBM_SETPOS, 0, 0);
         SetWindowSubclass(s.progress, Some(progress_subproc), 0, 0);
 
-        button("SHRED", IDC_SHRED, 12, 432, 250, 38);
-        button("Wipe Free Space", IDC_WIPE, 270, 432, 150, 38);
-        button("Cancel", IDC_CANCEL, 428, 432, 80, 38);
+        button("SHRED", IDC_SHRED, 12, 432, 200, 38);
+        button("Wipe Free Space", IDC_WIPE, 220, 432, 150, 38);
+        button("Sanitize…", IDC_SANITIZE, 378, 432, 100, 38);
+        button("Cancel", IDC_CANCEL, 486, 432, 62, 38);
 
         // font pass
         for id in [
@@ -1096,6 +1123,7 @@ pub fn run(paths: &[PathBuf]) {
             IDC_WIPE,
             IDC_CANCEL,
             IDC_HELP,
+            IDC_SANITIZE,
         ] {
             let child = GetDlgItem(hwnd, id);
             if !child.is_null() {
@@ -1131,6 +1159,519 @@ pub fn run(paths: &[PathBuf]) {
         let mut msg: MSG = std::mem::zeroed();
         while windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             DispatchMessageW(&msg);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drive Sanitize dialog — modal, dark, typed confirmation. Opens \\.\Physical
+// Drive handles through crate::sanitize; the Sanitize click only records the
+// choice here, the caller executes the command afterwards.
+// ---------------------------------------------------------------------------
+
+struct SndState {
+    hwnd: HWND,
+    list: HWND,
+    combo: HWND,
+    edit: HWND,
+    status: HWND,
+    font: HGDIOBJ,
+    bg_brush: HGDIOBJ,
+    list_bg_brush: HGDIOBJ,
+    drives: Vec<crate::sanitize::PhysicalDrive>,
+    done: bool,
+    pick: Option<(u32, crate::sanitize::SanitizeAction)>,
+}
+
+fn snd_state_of(hwnd: HWND) -> Option<&'static mut SndState> {
+    unsafe {
+        let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SndState;
+        if p.is_null() {
+            None
+        } else {
+            Some(&mut *p)
+        }
+    }
+}
+
+fn set_snd_status(st: &SndState, text: &str) {
+    let w = to_wide(text);
+    unsafe {
+        SetWindowTextW(st.status, w.as_ptr());
+    }
+}
+
+fn edit_text(hwnd: HWND) -> String {
+    unsafe {
+        let len = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(hwnd);
+        let mut buf = vec![0u16; len as usize + 2];
+        let n = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+            hwnd,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+        );
+        buf.truncate(n.max(0) as usize);
+        String::from_utf16_lossy(&buf).trim().to_string()
+    }
+}
+
+/// Supported actions for a drive, in priority order (crypto first).
+fn supported_actions(d: &crate::sanitize::PhysicalDrive) -> Vec<crate::sanitize::SanitizeAction> {
+    let mut v = Vec::new();
+    if d.protocol == crate::sanitize::Protocol::Nvme {
+        if d.caps.crypto {
+            v.push(crate::sanitize::SanitizeAction::CryptoScramble);
+        }
+        if d.caps.block {
+            v.push(crate::sanitize::SanitizeAction::BlockErase);
+        }
+    }
+    v
+}
+
+/// Repopulate the operation combo from the currently selected drive.
+fn sync_action_combo(st: &mut SndState) {
+    unsafe {
+        SendMessageW(st.combo, CB_RESETCONTENT, 0, 0);
+    }
+    let sel = unsafe { SendMessageW(st.list, LB_GETCURSEL, 0, 0) };
+    if sel < 0 || (sel as usize) >= st.drives.len() {
+        let t = to_wide("— no drive selected —");
+        unsafe {
+            SendMessageW(st.combo, CB_ADDSTRING, 0, t.as_ptr() as isize);
+            SendMessageW(st.combo, CB_SETCURSEL, 0, 0);
+        }
+        return;
+    }
+    let d = &st.drives[sel as usize];
+    let acts = supported_actions(d);
+    if acts.is_empty() {
+        let msg = if d.protocol == crate::sanitize::Protocol::Nvme {
+            "no sanitize capability"
+        } else {
+            "N/A — not NVMe"
+        };
+        let t = to_wide(msg);
+        unsafe {
+            SendMessageW(st.combo, CB_ADDSTRING, 0, t.as_ptr() as isize);
+            SendMessageW(st.combo, CB_SETCURSEL, 0, 0);
+        }
+        set_snd_status(st, &format!("PhysicalDrive{}: {}", d.number, msg));
+        return;
+    }
+    for a in &acts {
+        let t = to_wide(a.name());
+        unsafe {
+            SendMessageW(st.combo, CB_ADDSTRING, 0, t.as_ptr() as isize);
+        }
+    }
+    unsafe {
+        SendMessageW(st.combo, CB_SETCURSEL, 0, 0);
+    }
+    let model = if d.model.is_empty() { "(unknown model)".to_string() } else { d.model.clone() };
+    set_snd_status(
+        st,
+        &format!("PhysicalDrive{} · {} · capabilities: {}", d.number, model, d.caps.describe()),
+    );
+}
+
+/// Validate inputs; on success record the pick and close the dialog.
+fn try_sanitize(st: &mut SndState) {
+    let sel = unsafe { SendMessageW(st.list, LB_GETCURSEL, 0, 0) };
+    if sel < 0 || (sel as usize) >= st.drives.len() {
+        set_snd_status(st, "Select a drive first.");
+        return;
+    }
+    let (number, protocol, acts) = {
+        let d = &st.drives[sel as usize];
+        (d.number, d.protocol, supported_actions(d))
+    };
+    if acts.is_empty() {
+        set_snd_status(
+            st,
+            if protocol == crate::sanitize::Protocol::Nvme {
+                "This drive reports no sanitize capability."
+            } else {
+                "This drive is not NVMe — NVMe Sanitize does not apply."
+            },
+        );
+        return;
+    }
+    if edit_text(st.edit) != "SANITIZE" {
+        set_snd_status(st, "Type SANITIZE (exact, case-sensitive) to confirm.");
+        return;
+    }
+    let csel = unsafe { SendMessageW(st.combo, CB_GETCURSEL, 0, 0) };
+    let action = match acts.get(csel.max(0) as usize) {
+        Some(a) => *a,
+        None => {
+            set_snd_status(st, "Pick an operation.");
+            return;
+        }
+    };
+    st.pick = Some((number, action));
+    unsafe {
+        DestroyWindow(st.hwnd);
+    }
+}
+
+unsafe extern "system" fn snd_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARAM) -> LRESULT {
+    let mut result: LRESULT = 0;
+    let mut handled = false;
+    let st = snd_state_of(hwnd);
+    match msg {
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as i32;
+            if let Some(st) = st {
+                match id {
+                    IDC_SND_LIST | IDC_SND_COMBO => {
+                        sync_action_combo(st);
+                        handled = true;
+                    }
+                    IDC_SND_GO => {
+                        try_sanitize(st);
+                        handled = true;
+                    }
+                    IDC_SND_CANCEL => {
+                        DestroyWindow(hwnd);
+                        handled = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lp as *const DRAWITEMSTRUCT);
+            if let Some(st) = st {
+                let pressed = dis.itemState & ODS_SELECTED != 0;
+                let danger = dis.hwndItem == GetDlgItem(hwnd, IDC_SND_GO);
+                let title = window_text(dis.hwndItem);
+                paint_button(dis.hDC, dis.rcItem, pressed, danger, &title, st.font);
+            }
+            result = 1;
+            handled = true;
+        }
+        WM_MEASUREITEM => {
+            let mi = &mut *(lp as *mut MEASUREITEMSTRUCT);
+            mi.itemHeight = 22;
+            result = 1;
+            handled = true;
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = wp as HDC;
+            SetTextColor(hdc, C_TEXT);
+            SetBkColor(hdc, C_BG);
+            result = match st {
+                Some(s) => s.bg_brush as isize,
+                None => GetStockObject(9) as isize, // WHITE_BRUSH fallback
+            };
+            handled = true;
+        }
+        WM_CTLCOLORLISTBOX => {
+            let hdc = wp as HDC;
+            SetTextColor(hdc, C_TEXT);
+            SetBkColor(hdc, C_LIST_BG);
+            result = match st {
+                Some(s) => s.list_bg_brush as isize,
+                None => GetStockObject(9) as isize,
+            };
+            handled = true;
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            handled = true;
+        }
+        WM_DESTROY => {
+            if let Some(st) = st {
+                st.done = true;
+            }
+            handled = true;
+        }
+        _ => {}
+    }
+    if handled {
+        result
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+/// Build and run the modal dialog; returns the chosen (drive, action) or None.
+unsafe fn sanitize_dialog_run(
+    parent: HWND,
+    drives: Vec<crate::sanitize::PhysicalDrive>,
+) -> Option<(u32, crate::sanitize::SanitizeAction)> {
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let class_name = to_wide("ShredWinSanitize");
+    let bg = CreateSolidBrush(C_BG);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(snd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: LoadIconW(std::ptr::null_mut(), mi_resource(IDI_ICON)),
+        hCursor: LoadCursorW(std::ptr::null_mut(), mi_resource(IDC_ARROW as i32)),
+        hbrBackground: bg,
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    RegisterClassExW(&wc);
+
+    // Client area 560 x 416, centered on the parent.
+    let mut wr = RECT { left: 0, top: 0, right: 560, bottom: 416 };
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    AdjustWindowRectEx(&mut wr, style, 0, 0);
+    let dw = wr.right - wr.left;
+    let dh = wr.bottom - wr.top;
+    let mut pr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetWindowRect(parent, &mut pr);
+    let x = (pr.left + pr.right) / 2 - dw / 2;
+    let y = (pr.top + pr.bottom) / 2 - dh / 2;
+
+    let dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        class_name.as_ptr(),
+        to_wide("Drive Sanitize").as_ptr(),
+        style,
+        x,
+        y,
+        dw,
+        dh,
+        parent,
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null_mut(),
+    );
+    if dlg.is_null() {
+        return None;
+    }
+    let dark: i32 = 1;
+    DwmSetWindowAttribute(
+        dlg,
+        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+        &dark as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+
+    let font = CreateFontW(
+        20,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        to_wide("Segoe UI").as_ptr(),
+    );
+    let list_bg = CreateSolidBrush(C_LIST_BG);
+    let st = Box::new(SndState {
+        hwnd: dlg,
+        list: std::ptr::null_mut(),
+        combo: std::ptr::null_mut(),
+        edit: std::ptr::null_mut(),
+        status: std::ptr::null_mut(),
+        font,
+        bg_brush: bg as HGDIOBJ,
+        list_bg_brush: list_bg as HGDIOBJ,
+        drives,
+        done: false,
+        pick: None,
+    });
+    let st_ptr: *mut SndState = Box::leak(st);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, st_ptr as isize);
+    let s = &mut *st_ptr;
+
+    let static_text = |text: &str, x: i32, y: i32, w: i32, h: i32| -> HWND {
+        let t = to_wide(text);
+        CreateWindowExW(
+            0,
+            to_wide("STATIC").as_ptr(),
+            t.as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            dlg,
+            0 as HANDLE,
+            hinst,
+            std::ptr::null_mut(),
+        )
+    };
+
+    static_text(
+        "IRREVERSIBLE — whole-drive destruction. Sanitize commands the drive's own firmware to erase the ENTIRE physical disk: every partition, every file, unrecoverable. If this drive holds Windows or your data, it is gone. Sanitize continues inside the drive after this window closes.",
+        12,
+        12,
+        536,
+        90,
+    );
+    static_text("Drive", 12, 108, 200, 20);
+    s.list = CreateWindowExW(
+        0,
+        to_wide("LISTBOX").as_ptr(),
+        std::ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_HASSTRINGS,
+        12,
+        130,
+        536,
+        118,
+        dlg,
+        IDC_SND_LIST as HANDLE,
+        hinst,
+        std::ptr::null_mut(),
+    );
+    for d in &s.drives {
+        let t = to_wide(&crate::sanitize::format_drive(d));
+        SendMessageW(s.list, LB_ADDSTRING, 0, t.as_ptr() as isize);
+    }
+
+    static_text("Operation", 12, 258, 90, 20);
+    s.combo = CreateWindowExW(
+        0,
+        to_wide("COMBOBOX").as_ptr(),
+        std::ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        106,
+        254,
+        250,
+        320,
+        dlg,
+        IDC_SND_COMBO as HANDLE,
+        hinst,
+        std::ptr::null_mut(),
+    );
+
+    static_text("Type SANITIZE to confirm:", 12, 296, 240, 20);
+    s.edit = CreateWindowExW(
+        0,
+        to_wide("EDIT").as_ptr(),
+        std::ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        256,
+        292,
+        140,
+        26,
+        dlg,
+        IDC_SND_EDIT as HANDLE,
+        hinst,
+        std::ptr::null_mut(),
+    );
+
+    s.status = CreateWindowExW(
+        0,
+        to_wide("STATIC").as_ptr(),
+        std::ptr::null(),
+        WS_CHILD | WS_VISIBLE,
+        12,
+        330,
+        536,
+        20,
+        dlg,
+        IDC_SND_STATUS as HANDLE,
+        hinst,
+        std::ptr::null_mut(),
+    );
+
+    let mk_btn = |text: &str, id: i32, x: i32, w: i32| -> HWND {
+        let t = to_wide(text);
+        CreateWindowExW(
+            0,
+            to_wide("BUTTON").as_ptr(),
+            t.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            x,
+            368,
+            w,
+            34,
+            dlg,
+            id as HANDLE,
+            hinst,
+            std::ptr::null_mut(),
+        )
+    };
+    let go = mk_btn("Sanitize", IDC_SND_GO, 330, 110);
+    let cancel = mk_btn("Cancel", IDC_SND_CANCEL, 448, 100);
+
+    // font pass: buttons, list, combo, edit, status, then any remaining statics
+    for c in [s.list, s.combo, s.edit, s.status, go, cancel] {
+        SendMessageW(c, WM_SETFONT, font as usize, TRUE as isize);
+    }
+    let mut child = GetWindow(dlg, 5); // GW_CHILD
+    while !child.is_null() {
+        SendMessageW(child, WM_SETFONT, font as usize, TRUE as isize);
+        child = GetWindow(child, 2); // GW_HWNDNEXT
+    }
+
+    if !s.drives.is_empty() {
+        SendMessageW(s.list, LB_SETCURSEL, 0, 0);
+    }
+    sync_action_combo(s);
+
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+
+    // Nested modal loop (the parent window is disabled by the caller).
+    while !(*st_ptr).done {
+        let mut msg: MSG = std::mem::zeroed();
+        if windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) <= 0 {
+            break;
+        }
+        DispatchMessageW(&msg);
+    }
+    (*st_ptr).pick.take()
+}
+
+/// Enumerate drives, run the dialog, then execute the chosen sanitize command.
+fn open_sanitize_dialog(parent: HWND) {
+    let drives = crate::sanitize::list();
+    if drives.is_empty() {
+        let m = to_wide(
+            "No physical drives could be opened — ShredWin needs administrator rights for drive sanitize.",
+        );
+        unsafe {
+            MessageBoxW(
+                parent,
+                m.as_ptr(),
+                to_wide("ShredWin").as_ptr(),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+        return;
+    }
+    let pick = unsafe {
+        // Disable parent input while the dialog is open. (EnableWindow lives
+        // behind an extra windows-sys feature; WS_DISABLED does the same job.)
+        let style = GetWindowLongPtrW(parent, GWL_STYLE);
+        SetWindowLongPtrW(parent, GWL_STYLE, style | WS_DISABLED as isize);
+        let pick = sanitize_dialog_run(parent, drives);
+        SetWindowLongPtrW(parent, GWL_STYLE, style);
+        SetForegroundWindow(parent);
+        pick
+    };
+    if let Some((number, action)) = pick {
+        let (msg, ok) = match crate::sanitize::sanitize(number, action) {
+            Ok(msg) => (msg, true),
+            Err(e) => (format!("sanitize failed: {e}"), false),
+        };
+        let m = to_wide(&msg);
+        let flags = MB_OK | if ok { MB_ICONINFORMATION } else { MB_ICONWARNING };
+        unsafe {
+            MessageBoxW(
+                parent,
+                m.as_ptr(),
+                to_wide("Drive Sanitize").as_ptr(),
+                flags,
+            );
         }
     }
 }

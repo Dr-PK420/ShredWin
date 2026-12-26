@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::menu;
+use crate::sanitize::{self, SanitizeAction};
 use crate::shred::{
     self, collect_files, is_recycle_bin_target, recycle_bin_targets, start_free_space_job,
     start_shred_job, Event, Method, Report, ShredConfig,
 };
 use crate::storage_info::{self, DriveKind};
 
-const VERSION: &str = "2.1.0";
+const VERSION: &str = "1.1.0";
 
 // ---------------------------------------------------------------------------
 // Mode detection
@@ -41,6 +42,7 @@ pub fn detect_cli(args: &[OsString]) -> bool {
             "shred"
                 | "shred-bin"
                 | "wipe-free"
+                | "sanitize"
                 | "install-context-menu"
                 | "install"
                 | "uninstall-context-menu"
@@ -78,6 +80,7 @@ enum Cmd {
     Shred,
     ShredBin,
     WipeFree,
+    Sanitize,
     InstallMenu,
     UninstallMenu,
     Help,
@@ -95,6 +98,8 @@ struct Parsed {
     verify: bool,
     force_multipass: bool,
     force_zerofill: bool,
+    drive: Option<u32>,
+    action: Option<SanitizeAction>,
 }
 
 enum Tok {
@@ -117,6 +122,8 @@ fn parse(args: &[OsString]) -> Parsed {
         verify: true,
         force_multipass: false,
         force_zerofill: false,
+        drive: None,
+        action: None,
     };
 
     let mut toks: Vec<Tok> = Vec::new();
@@ -149,6 +156,7 @@ fn parse(args: &[OsString]) -> Parsed {
                 "shred" | "--shred" => p.cmd = Cmd::Shred,
                 "shred-bin" | "shredbin" => p.cmd = Cmd::ShredBin,
                 "wipe-free" | "--wipe-free" => p.cmd = Cmd::WipeFree,
+                "sanitize" | "--sanitize" => p.cmd = Cmd::Sanitize,
                 "install-context-menu" | "install" | "--install-menu" => p.cmd = Cmd::InstallMenu,
                 "uninstall-context-menu" | "uninstall" | "--uninstall-menu" => {
                     p.cmd = Cmd::UninstallMenu
@@ -159,6 +167,21 @@ fn parse(args: &[OsString]) -> Parsed {
                 "--no-verify" => p.verify = false,
                 "--force-multipass" => p.force_multipass = true,
                 "--force-zerofill" => p.force_zerofill = true,
+                "--drive" | "-d" => {
+                    if let Some(v) = value(&i, &toks) {
+                        p.drive = v.trim().parse::<u32>().ok();
+                        i += 1;
+                    }
+                }
+                "--action" | "-a" => {
+                    if let Some(v) = value(&i, &toks) {
+                        match SanitizeAction::parse(&v) {
+                            Some(a) => p.action = Some(a),
+                            None => eprintln!("unknown sanitize action: {v} (block|crypto)"),
+                        }
+                        i += 1;
+                    }
+                }
                 "--method" | "-m" => {
                     if let Some(v) = value(&i, &toks) {
                         match parse_method(&v) {
@@ -186,6 +209,7 @@ fn parse(args: &[OsString]) -> Parsed {
                     "shred"
                         | "shred-bin"
                         | "wipe-free"
+                        | "sanitize"
                         | "install-context-menu"
                         | "install"
                         | "uninstall-context-menu"
@@ -197,6 +221,7 @@ fn parse(args: &[OsString]) -> Parsed {
                     "shred" => Cmd::Shred,
                     "shred-bin" => Cmd::ShredBin,
                     "wipe-free" => Cmd::WipeFree,
+                    "sanitize" => Cmd::Sanitize,
                     "install-context-menu" | "install" => Cmd::InstallMenu,
                     "uninstall-context-menu" | "uninstall" => Cmd::UninstallMenu,
                     "help" => Cmd::Help,
@@ -227,6 +252,8 @@ Usage:
   shredwin.exe shred <paths...>         shred files and folders
   shredwin.exe shred-bin                secure-empty every Recycle Bin
   shredwin.exe wipe-free <path>         wipe free space on a volume
+  shredwin.exe sanitize                 list physical drives + NVMe sanitize capabilities
+  shredwin.exe sanitize --drive <n>     NVMe Sanitize on drive n (IRREVERSIBLE)
   shredwin.exe install-context-menu     register "Shred Permanently" (elevated)
   shredwin.exe uninstall-context-menu   remove the registration
   shredwin.exe --cli shred <paths...>   headless shred of bare paths
@@ -243,6 +270,8 @@ Options:
                                         (default: 1-pass random + TRIM)
   --force-zerofill                      force the zero-fill free-space wipe
                                         (default: DSM retrim on TRIM volumes)
+  --drive <n>                           physical drive number (sanitize)
+  --action <block|crypto>               sanitize operation (NVMe only)
   -h, --help                            this help
   -V, --version                         version
 
@@ -685,6 +714,141 @@ fn run_wipe_free(p: &Parsed) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
+// Sanitize (NVMe whole-drive erase — guarded, never automated by accident)
+// ---------------------------------------------------------------------------
+
+fn run_sanitize(p: &Parsed) -> i32 {
+    let drives = sanitize::list();
+    if drives.is_empty() {
+        eprintln!("No physical drives could be opened — ShredWin needs administrator rights for this.");
+        return 1;
+    }
+    println!("Physical drives:");
+    for d in &drives {
+        println!("  {}", sanitize::format_drive(d));
+    }
+
+    let number = match p.drive {
+        Some(n) => n,
+        None => {
+            println!();
+            println!("Listing only. To erase:  shredwin.exe sanitize --drive <n> [--action block|crypto]");
+            return 0;
+        }
+    };
+
+    let drv = match drives.iter().find(|d| d.number == number) {
+        Some(d) => d,
+        None => {
+            eprintln!("PhysicalDrive{number} not found among accessible drives.");
+            return 2;
+        }
+    };
+    if drv.protocol != sanitize::Protocol::Nvme {
+        eprintln!(
+            "PhysicalDrive{number} is not NVMe — NVMe Sanitize does not apply. For a SATA drive use the vendor's ATA Secure Erase tooling."
+        );
+        return 2;
+    }
+
+    // Choose the operation: explicit --action, or the single supported one.
+    let action = match p.action {
+        Some(a) => a,
+        None => {
+            let supported: Vec<SanitizeAction> = [
+                (drv.caps.crypto, SanitizeAction::CryptoScramble),
+                (drv.caps.block, SanitizeAction::BlockErase),
+            ]
+            .iter()
+            .filter(|(ok, _)| *ok)
+            .map(|(_, a)| *a)
+            .collect();
+            match supported.len() {
+                0 => {
+                    eprintln!("This drive reports no sanitize capability.");
+                    return 2;
+                }
+                1 => supported[0],
+                _ => {
+                    eprintln!(
+                        "This drive supports several sanitize operations — pick one: --action <block|crypto> (capabilities: {}).",
+                        drv.caps.describe()
+                    );
+                    return 2;
+                }
+            }
+        }
+    };
+    let supported = match action {
+        SanitizeAction::CryptoScramble => drv.caps.crypto,
+        SanitizeAction::BlockErase => drv.caps.block,
+    };
+    if !supported {
+        eprintln!(
+            "This drive does not support {} (capabilities: {}).",
+            action.name(),
+            drv.caps.describe()
+        );
+        return 2;
+    }
+
+    let model = if drv.model.is_empty() { "(unknown model)".to_string() } else { drv.model.clone() };
+    let kind_note = match action {
+        SanitizeAction::CryptoScramble => "Crypto Scramble destroys the media encryption key — near-instant and unrecoverable.",
+        SanitizeAction::BlockErase => "Block Erase instructs the drive to erase all user data blocks internally.",
+    };
+    println!();
+    println!("================================================================");
+    println!("  WARNING — IRREVERSIBLE WHOLE-DRIVE ERASURE");
+    println!("================================================================");
+    println!("  Target:     PhysicalDrive{number} · {model}");
+    println!("  Operation:  {}", action.name());
+    println!("  {kind_note}");
+    println!();
+    println!("  The drive's own firmware will destroy every partition and every");
+    println!("  file on the whole physical disk. If this drive holds your");
+    println!("  operating system, the machine will not boot afterwards.");
+    println!("  Sanitize runs asynchronously inside the drive and continues");
+    println!("  after this tool exits. There is no recovery.");
+    println!("================================================================");
+
+    if !p.force && !confirm_typed("SANITIZE") {
+        println!("Aborted — nothing was sent to the drive.");
+        return 0;
+    }
+
+    match sanitize::sanitize(number, action) {
+        Ok(msg) => {
+            println!();
+            println!("{msg}");
+            0
+        }
+        Err(e) => {
+            eprintln!();
+            eprintln!("sanitize failed: {e}");
+            1
+        }
+    }
+}
+
+/// Typed confirmation for the most destructive operation: the user must type
+/// the word exactly. Unlike confirm(), a non-console stdin REFUSES (this must
+/// never fire from a script, pipe or context-menu verb without --force).
+fn confirm_typed(expected: &str) -> bool {
+    if !crate::win32fs::stdin_is_console() {
+        eprintln!("Refusing: stdin is not a console. Pass --force to run unattended.");
+        return false;
+    }
+    print!("Type {expected} (exact, case-sensitive) to confirm: ");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    line.trim_end_matches(['\r', '\n']) == expected
+}
+
+// ---------------------------------------------------------------------------
 // Entry
 // ---------------------------------------------------------------------------
 
@@ -708,6 +872,7 @@ pub fn run(args: &[OsString]) -> i32 {
         Cmd::Paths | Cmd::Shred => run_shred_paths(args, &p),
         Cmd::ShredBin => run_shred_bin(&p),
         Cmd::WipeFree => run_wipe_free(&p),
+        Cmd::Sanitize => run_sanitize(&p),
         Cmd::InstallMenu => match menu::install_context_menu() {
             Ok(()) => {
                 menu::set_menu_pref_installed(true);
