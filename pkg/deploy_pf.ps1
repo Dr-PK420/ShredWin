@@ -8,7 +8,7 @@ Start-Transcript -Path "$root\pkg\deploy.log" -Force | Out-Null
 try {
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
     # Static-CRT build (no vcruntime140 dependency), icon embedded via winres.
-    Copy-Item "$root\target\x86_64-pc-windows-msvc\release\shredwin.exe" $dst -Force
+    Copy-Item "$root\target\release\shredwin.exe" $dst -Force
     "staged: $((Get-ChildItem $dst | ForEach-Object Name) -join ', ')"
 
     # Full re-register: uninstall removes stale Background verb + legacy
