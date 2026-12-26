@@ -114,6 +114,11 @@ pub struct ShredConfig {
     /// Force the zero-fill free-space wipe even when the volume has TRIM
     /// (default: DSM retrim on TRIM-capable volumes).
     pub force_zerofill: bool,
+    /// Eco / Low-CPU mode: workers run at background scheduling priority
+    /// and pause briefly between chunk writes, keeping CPU near 1-2% even
+    /// during multi-gigabyte operations (slower, but never starves the
+    /// foreground system).
+    pub low_cpu: bool,
 }
 
 impl Default for ShredConfig {
@@ -124,6 +129,7 @@ impl Default for ShredConfig {
             verify: true,
             force_multipass: false,
             force_zerofill: false,
+            low_cpu: false,
         }
     }
 }
@@ -255,7 +261,7 @@ pub fn shred_one(
     // ---- fill passes over the main stream ----
     let passes = effective_passes(cfg, &drive);
     let mut written = 0u64;
-    let mut writer = match ShredWriter::open(path, res.size) {
+    let mut writer = match ShredWriter::open(path, res.size, cfg.low_cpu) {
         Ok(w) => w,
         Err(e) => {
             // File could not be opened for writing: maybe locked.
@@ -340,7 +346,7 @@ pub fn shred_one(
             }
             let sp = win32fs::stream_path(path, s);
             let ssize = win32fs::file_size(&sp).unwrap_or(0);
-            let mut sw = match ShredWriter::open(&sp, ssize) {
+            let mut sw = match ShredWriter::open(&sp, ssize, cfg.low_cpu) {
                 Ok(w) => w,
                 Err(_) => continue,
             };
@@ -541,6 +547,11 @@ pub fn start_shred_job(
         let h = std::thread::Builder::new()
             .stack_size(1 << 20)
             .spawn(move || {
+                // Bulk shredding never starves the foreground UI: run at
+                // BELOW_NORMAL always, and in full background scheduling +
+                // I/O mode when eco mode is on.
+                win32fs::lower_thread_priority();
+                let bg = cfg.low_cpu && win32fs::enter_background_mode();
                 let log_tx = tx_w.clone();
                 let log = move |msg: String| {
                     let _ = log_tx.send(Event::Log(msg));
@@ -561,6 +572,9 @@ pub fn start_shred_job(
                     done_counter.fetch_add(1, Ordering::SeqCst);
                     let _ = tx_w.send(Event::FileDone { result: res });
                 }
+                if bg {
+                    win32fs::end_background_mode();
+                }
             });
         match h {
             Ok(h) => handles.push(h),
@@ -579,6 +593,7 @@ pub fn start_shred_job(
     let join = std::thread::Builder::new()
         .stack_size(1 << 20)
         .spawn(move || {
+            win32fs::lower_thread_priority();
             for h in handles {
                 let _ = h.join();
             }
@@ -754,6 +769,11 @@ pub fn wipe_free_space(root: &Path, cfg: &ShredConfig, cancel: &AtomicBool, tx: 
                     break;
                 }
                 written_in_file += n as u64;
+                if cfg.low_cpu && written_in_file < chunk {
+                    // Eco mode: yield between 4 MiB writes so the wipe stays
+                    // near-idle on fast drives.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             if failed || written_in_file >= chunk {
                 break;
@@ -811,7 +831,12 @@ pub fn start_free_space_job(root: PathBuf, cfg: ShredConfig) -> Job {
     let join = std::thread::Builder::new()
         .stack_size(1 << 20)
         .spawn(move || {
+            win32fs::lower_thread_priority();
+            let bg = cfg2.low_cpu && win32fs::enter_background_mode();
             wipe_free_space(&root, &cfg2, &cancel2, &tx2);
+            if bg {
+                win32fs::end_background_mode();
+            }
         })
         .expect("wipe thread");
     drop(tx);

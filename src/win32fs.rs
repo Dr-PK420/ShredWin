@@ -13,6 +13,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use windows_sys::core::PCWSTR;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
@@ -25,6 +26,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Console::{
     AttachConsole, FreeConsole, GetConsoleMode, GetConsoleWindow, GetStdHandle, SetStdHandle,
     STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    THREAD_PRIORITY_BELOW_NORMAL,
 };
 
 /// True when stdin is attached to a real console (interactive user), false
@@ -115,6 +120,33 @@ pub fn random_u64() -> u64 {
     let mut b = [0u8; 8];
     random_bytes(&mut b);
     u64::from_le_bytes(b)
+}
+
+// ---------------------------------------------------------------------------
+// Thread scheduling for background work
+// ---------------------------------------------------------------------------
+
+/// Drop the calling thread to BELOW_NORMAL so bulk shredding never starves
+/// the foreground UI, browser or games. Call once at worker-thread start.
+pub fn lower_thread_priority() {
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// Enter Windows background mode — lowers both scheduler priority and
+/// disk-I/O priority (the "Eco / Low-CPU" behaviour). Returns true on
+/// success; the caller must pair it with `end_background_mode()` before the
+/// thread exits, per the SDK contract.
+pub fn enter_background_mode() -> bool {
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 }
+}
+
+/// Leave background mode (pairs with `enter_background_mode`).
+pub fn end_background_mode() {
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+    }
 }
 
 /// Scrub a UTF-16 buffer.
@@ -331,13 +363,16 @@ pub struct ShredWriter {
     tail: *mut c_void,
     size: u64,
     buffer: AlignedBuffer,
+    /// Eco mode: pause briefly between chunk writes so the worker stays near
+    /// idle CPU on fast drives (throughput traded for politeness).
+    eco: bool,
 }
 
 impl ShredWriter {
     /// Open for write-through fill passes. `size` is the file's ORIGINAL
     /// size (shred_one truncates to zero first so the fill hits live
     /// clusters; writing back up to `size` re-extends the file).
-    pub fn open(path: &Path, size: u64) -> io::Result<Self> {
+    pub fn open(path: &Path, size: u64, eco: bool) -> io::Result<Self> {
         let wp = WidePath::new(path);
 
         // Uncached pass handle.
@@ -377,6 +412,7 @@ impl ShredWriter {
             tail,
             size,
             buffer: AlignedBuffer::new(CHUNK_SIZE),
+            eco,
         })
     }
 
@@ -403,6 +439,11 @@ impl ShredWriter {
         for i in 0..full_chunks {
             Self::seek(self.handle, (i * CHUNK_SIZE) as u64)?;
             write_file_raw(self.handle, self.buffer.as_slice())?;
+            if self.eco && i + 1 < full_chunks {
+                // Eco mode: yield the core between chunks so CPU stays near
+                // idle even on multi-GB/s NVMe. Skipped after the last chunk.
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
 
         // Trailing partial sector through the tail handle.

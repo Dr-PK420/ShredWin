@@ -104,6 +104,7 @@ const IDC_SANITIZE: i32 = 115;
 const IDC_ENCRYPT: i32 = 116;
 const IDC_DECRYPT: i32 = 117;
 const IDC_CRYPTO_ERASE: i32 = 118;
+const IDC_ECO: i32 = 119;
 const IDT_TIMER: usize = 1;
 const IDT_RAM_TIMER: usize = 2;
 const IDI_ICON: i32 = 101; // winres IDI_ICON1
@@ -129,6 +130,9 @@ const IDC_PW_CANCEL: i32 = 215;
 // imports elsewhere, and the names are stable Win32 constants).
 const PM_REMOVE: u32 = 1;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORBTN: u32 = 0x013D;
+const BS_AUTOCHECKBOX: u32 = 0x0003;
+const BM_GETCHECK: u32 = 0x00F0;
 
 // Dark palette
 const C_BG: COLORREF = gdi_rgb(32, 32, 32);
@@ -159,6 +163,7 @@ struct State {
     status: HWND,
     badge: HWND,
     ram: HWND,
+    eco: HWND,
     font: HGDIOBJ,
     bg_brush: HGDIOBJ,
     list_bg_brush: HGDIOBJ,
@@ -167,6 +172,10 @@ struct State {
     cancel: Option<Arc<AtomicBool>>,
     done: usize,
     total: usize,
+    /// Last text pushed to the RAM / status labels — SetWindowTextW is only
+    /// called when the string actually changes (no repaint churn while idle).
+    last_ram: String,
+    last_status: String,
 }
 
 unsafe impl Send for State {}
@@ -192,6 +201,9 @@ ENCRYPT / DECRYPT / CRYPTO-ERASE — passphrase-protected files (.swenc):\n\
 • AES-256-CBC + HMAC-SHA256, key derived from your passphrase (PBKDF2)\n\
 • Encrypt writes <name>.swenc and keeps the original; Decrypt restores it\n\
 • Crypto-erase overwrites files with random data, then deletes them\n\n\
+ECO / LOW-CPU MODE (checkbox) — keeps shredding polite:\n\
+• workers run at background priority and pace their writes\n\
+• CPU stays near 1-2% even on fast NVMe; shredding takes longer\n\n\
 METHOD — the overwrite pattern used when shredding:\n\
 • Zero is the fastest; DoD, Schneier and Gutmann use progressively more passes";
     let t = to_wide(text);
@@ -384,16 +396,27 @@ fn working_set_bytes() -> u64 {
 }
 
 /// Refresh the RAM readout next to the drive badge. Integer arithmetic
-/// only — tenths of a megabyte, no float formatting machinery.
+/// only — tenths of a megabyte, no float formatting machinery. The text is
+/// compared against the previous value so an unchanged readout costs zero
+/// SetWindowTextW / repaint calls on the 500 ms tick.
 fn update_ram(st: &mut State) {
     let tenths = (working_set_bytes() * 10) / (1024 * 1024);
-    let w = to_wide(&format!("RAM {}.{} MB", tenths / 10, tenths % 10));
+    let text = format!("RAM {}.{} MB", tenths / 10, tenths % 10);
+    if text == st.last_ram {
+        return;
+    }
+    st.last_ram = text.clone();
+    let w = to_wide(&text);
     unsafe {
         SetWindowTextW(st.ram, w.as_ptr());
     }
 }
 
 fn set_status(st: &mut State, text: &str) {
+    if text == st.last_status {
+        return;
+    }
+    st.last_status = text.to_string();
     let w = to_wide(text);
     unsafe {
         SetWindowTextW(st.status, w.as_ptr());
@@ -422,6 +445,11 @@ fn selected_method(st: &State) -> crate::shred::Method {
     }
 }
 
+/// Eco / Low-CPU checkbox state (BST_CHECKED = 1).
+fn eco_mode(st: &State) -> bool {
+    unsafe { SendMessageW(st.eco, BM_GETCHECK, 0, 0) == 1 }
+}
+
 // ---------------------------------------------------------------------------
 // Job plumbing
 // ---------------------------------------------------------------------------
@@ -431,6 +459,12 @@ fn drain_events(st: &mut State) {
         return;
     }
     let mut finished = None;
+    // Batch: workers can emit thousands of events between 150 ms ticks
+    // (per-file FileStart/FileDone plus log lines). Collapse them so each
+    // tick performs at most ONE progress update and ONE status update,
+    // no matter how deep the queue is.
+    let mut pending_status: Option<String> = None;
+    let mut saw_file_done = false;
     loop {
         // Scope the borrow of st.job so event handling can mutate st.
         let ev = match st.job.as_mut() {
@@ -447,21 +481,40 @@ fn drain_events(st: &mut State) {
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| p.display().to_string());
-                set_status(st, &name);
+                pending_status = Some(name);
             }
             FileDone { .. } => {
                 st.done += 1;
-                set_progress(st, st.done as i32, st.total.max(1) as i32);
-                set_status(st, &format!("{} / {} files done", st.done, st.total));
+                saw_file_done = true;
+                pending_status = None; // the counter wins over the file name
             }
-            Log(msg) => set_status(st, &msg),
+            Log(msg) => pending_status = Some(msg),
             Finished { report, cancelled } => {
                 finished = Some((report, cancelled));
                 break;
             }
         }
     }
+    if saw_file_done {
+        set_progress(st, st.done as i32, st.total.max(1) as i32);
+    }
+    let status = match pending_status {
+        Some(t) => Some(t),
+        None if saw_file_done && st.total > 0 => {
+            Some(format!("{} / {} files done", st.done, st.total))
+        }
+        None => None,
+    };
+    if let Some(text) = status {
+        set_status(st, &text);
+    }
     if let Some((report, cancelled)) = finished {
+        // Job over: stop the 150 ms timer entirely — nothing left to drain.
+        // (The 500 ms RAM timer keeps running; its update is a no-op unless
+        // the readout text actually changes.)
+        unsafe {
+            KillTimer(st.hwnd, IDT_TIMER);
+        }
         if let Some(j) = st.job.take() {
             let _ = j.join.map(|h| h.join());
         }
@@ -525,6 +578,7 @@ fn start_shred(st: &mut State) {
         verify: true,
         force_multipass: false,
         force_zerofill: false,
+        low_cpu: eco_mode(st),
     };
     let files = crate::shred::collect_files(&st.files);
     let dir_targets: Vec<std::path::PathBuf> = st
@@ -568,6 +622,7 @@ fn start_wipe(st: &mut State) {
         verify: true,
         force_multipass: false,
         force_zerofill: false,
+        low_cpu: eco_mode(st),
     };
     let job = crate::shred::start_free_space_job(root, cfg);
     st.cancel = Some(job.cancel.clone());
@@ -905,6 +960,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARA
             };
             handled = true;
         }
+        WM_CTLCOLORBTN => {
+            // BS_AUTOCHECKBOX draws its label through this message: keep it
+            // light-on-dark like the rest of the UI.
+            let hdc = wp as HDC;
+            SetTextColor(hdc, C_TEXT);
+            SetBkColor(hdc, C_BG);
+            result = match st {
+                Some(s) => s.bg_brush as isize,
+                None => GetStockObject(9) as isize,
+            };
+            handled = true;
+        }
         WM_CTLCOLORLISTBOX => {
             // dark background for the empty area below owner-drawn items
             let hdc = wp as HDC;
@@ -959,12 +1026,12 @@ pub fn run(paths: &[PathBuf]) {
         };
         RegisterClassExW(&wc);
 
-        // Client area 560 x 526 (two button rows).
+        // Client area 560 x 552 (two button rows + eco checkbox).
         let mut wr = RECT {
             left: 0,
             top: 0,
             right: 560,
-            bottom: 526,
+            bottom: 552,
         };
         let base_style = WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX;
         AdjustWindowRectEx(&mut wr, base_style, 0, WS_EX_WINDOWEDGE);
@@ -1026,6 +1093,7 @@ pub fn run(paths: &[PathBuf]) {
             status: std::ptr::null_mut(),
             badge: std::ptr::null_mut(),
             ram: std::ptr::null_mut(),
+            eco: std::ptr::null_mut(),
             font,
             bg_brush: bg_brush as HGDIOBJ,
             list_bg_brush: list_bg_brush as HGDIOBJ,
@@ -1034,6 +1102,8 @@ pub fn run(paths: &[PathBuf]) {
             cancel: None,
             done: 0,
             total: 0,
+            last_ram: String::new(),
+            last_status: String::new(),
         });
         let state_ptr: *mut State = Box::leak(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -1161,6 +1231,24 @@ pub fn run(paths: &[PathBuf]) {
         button("Decrypt…", IDC_DECRYPT, 188, 478, 168, 38);
         button("Crypto-erase…", IDC_CRYPTO_ERASE, 364, 478, 184, 38);
 
+        // Eco / Low-CPU mode checkbox (themed via the v6 manifest; colored
+        // by WM_CTLCOLORBTN in the window proc).
+        let eco_text = to_wide("Eco / Low-CPU mode");
+        s.eco = CreateWindowExW(
+            0,
+            to_wide("BUTTON").as_ptr(),
+            eco_text.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            12,
+            520,
+            300,
+            22,
+            hwnd,
+            IDC_ECO as HANDLE,
+            hinst,
+            std::ptr::null_mut(),
+        );
+
         // font pass
         for id in [
             IDC_ADD_FILES,
@@ -1175,6 +1263,7 @@ pub fn run(paths: &[PathBuf]) {
             IDC_ENCRYPT,
             IDC_DECRYPT,
             IDC_CRYPTO_ERASE,
+            IDC_ECO,
         ] {
             let child = GetDlgItem(hwnd, id);
             if !child.is_null() {

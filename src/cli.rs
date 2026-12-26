@@ -105,6 +105,7 @@ struct Parsed {
     verify: bool,
     force_multipass: bool,
     force_zerofill: bool,
+    low_cpu: bool,
     drive: Option<u32>,
     action: Option<SanitizeAction>,
     passphrase: Option<String>,
@@ -130,6 +131,7 @@ fn parse(args: &[OsString]) -> Parsed {
         verify: true,
         force_multipass: false,
         force_zerofill: false,
+        low_cpu: false,
         drive: None,
         action: None,
         passphrase: None,
@@ -179,6 +181,7 @@ fn parse(args: &[OsString]) -> Parsed {
                 "--no-verify" => p.verify = false,
                 "--force-multipass" => p.force_multipass = true,
                 "--force-zerofill" => p.force_zerofill = true,
+                "--low-cpu" | "--eco" => p.low_cpu = true,
                 "--passphrase" | "-p" => {
                     if let Some(v) = value(&i, &toks) {
                         p.passphrase = Some(v);
@@ -297,6 +300,8 @@ Options:
                                         (default: 1-pass random + TRIM)
   --force-zerofill                      force the zero-fill free-space wipe
                                         (default: DSM retrim on TRIM volumes)
+  --low-cpu, --eco                      background scheduling + chunk pacing;
+                                        keeps CPU near 1-2% during shredding
   --drive <n>                           physical drive number (sanitize)
   --action <block|crypto>               sanitize operation (NVMe only)
   --passphrase <pw>                     encryption passphrase (prompted if omitted;
@@ -574,6 +579,7 @@ fn run_shred_paths(_args: &[OsString], p: &Parsed) -> i32 {
         verify: p.verify,
         force_multipass: p.force_multipass,
         force_zerofill: p.force_zerofill,
+        low_cpu: p.low_cpu,
     };
     if p.paths.is_empty() {
         eprintln!("no target paths given");
@@ -589,6 +595,7 @@ fn run_shred_bin(p: &Parsed) -> i32 {
         verify: p.verify,
         force_multipass: p.force_multipass,
         force_zerofill: p.force_zerofill,
+        low_cpu: p.low_cpu,
     };
     let bins = recycle_bin_targets();
     if bins.is_empty() {
@@ -722,6 +729,7 @@ fn run_wipe_free(p: &Parsed) -> i32 {
         verify: p.verify,
         force_multipass: p.force_multipass,
         force_zerofill: p.force_zerofill,
+        low_cpu: p.low_cpu,
     };
     println!("Free-space wipe: {} — method {}", root.display(), cfg.method.label());
     let drive = storage_info::for_path(&root);

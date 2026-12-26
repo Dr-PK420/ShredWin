@@ -383,11 +383,16 @@ pub fn crypto_erase(path: &Path) -> io::Result<()> {
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
-        let mut chunk = vec![0u8; 64 * 1024];
+        // One 1 MiB buffer filled by a single BCryptGenRandom call, then
+        // reused for every chunk — one syscall per MiB, not per 64 KiB.
+        // (Repeating the same random block within the erase pass is fine:
+        // the goal is that ciphertext is unrecoverable, not entropy novelty.)
+        const CHUNK: usize = 1 << 20;
+        let mut chunk = vec![0u8; CHUNK.min(len as usize).max(1)];
+        win32fs::random_bytes(&mut chunk);
         let mut written = 0u64;
         while written < len {
             let n = ((len - written) as usize).min(chunk.len());
-            win32fs::random_bytes(&mut chunk[..n]);
             f.write_all(&chunk[..n])?;
             written += n as u64;
         }
