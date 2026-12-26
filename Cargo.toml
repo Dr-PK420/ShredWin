@@ -1,0 +1,46 @@
+[package]
+name = "shredwin"
+version = "1.0.0"
+edition = "2021"
+description = "ShredWin — permanent file, folder and free-space destruction for Windows NTFS"
+build = "build.rs"
+
+# Single dependency: raw C-style Win32 bindings, feature-gated so only the
+# exact APIs ShredWin calls are compiled (no COM/vtable wrappers, no fat
+# metadata). Randomness comes from bcrypt.dll's BCryptGenRandom, threading
+# from std, and the GUI is hand-rolled CreateWindowExW + common controls.
+[dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winres = "0.1.12"
+
+# Smallest possible binary: opt-level "z", fat LTO, one codegen unit,
+# no unwinding, no symbols. The CRT is linked statically (.cargo/config.toml)
+# so the exe is fully standalone.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

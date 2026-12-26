@@ -1,0 +1,1136 @@
+//! Pure Win32 GUI: one overlapped window, an owner-drawn dark file list, a
+//! method combobox, a themed progress bar, owner-drawn dark buttons, drag &
+//! drop, dark titlebar. No UI framework — just CreateWindowExW, comctl32 v6
+//! via the manifest, and a 150 ms timer that drains job events.
+
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use windows_sys::Win32::Foundation::{
+    COLORREF, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
+};
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetStockObject, HGDIOBJ,
+    InvalidateRect, PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
+    BitBlt, HDC, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, OUT_DEFAULT_PRECIS,
+};
+use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, GetFullPathNameW};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
+use windows_sys::Win32::UI::Shell::{
+    BROWSEINFOW, DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, SetWindowSubclass,
+    SHBrowseForFolderW, SHGetPathFromIDListW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CreateWindowExW, DefWindowProcW,
+    DispatchMessageW, GetClientRect, GetDlgItem, GetWindow, GetWindowLongPtrW, KillTimer,
+    LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETITEMHEIGHT,
+    LoadCursorW, LoadIconW, MessageBoxW, MSG, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetTimer, SetWindowTextW, SetWindowLongPtrW, ShowWindow, WNDCLASSEXW, CW_USEDEFAULT, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    SW_SHOWDEFAULT, WS_CHILD, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WS_VSCROLL, WS_VISIBLE,
+    WM_COMMAND, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_DROPFILES,
+    WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_TIMER, WM_USER,
+};
+
+/// MAKEINTRESOURCEW (not exported by windows-sys 0.61): a resource id
+/// reinterpreted as a wide-string pointer.
+const fn mi_resource(i: i32) -> windows_sys::core::PCWSTR {
+    i as usize as *const u16
+}
+
+/// SetBkMode mode constant (not exported from the Gdi module).
+/// TRANSPARENT = 1; OPAQUE = 2.
+const BK_MODE_TRANSPARENT: i32 = 1;
+
+/// BitBlt raster operation (not exported from the Gdi module): copy source.
+const SRCCOPY: u32 = 0x00CC_0020;
+
+// ---------------------------------------------------------------------------
+// Constants not exported without the Win32_UI_Controls feature
+// ---------------------------------------------------------------------------
+
+const PBM_SETRANGE32: u32 = WM_USER + 6;
+const PBM_SETPOS: u32 = WM_USER + 2;
+const PBM_GETRANGE: u32 = WM_USER + 7;
+const PBM_GETPOS: u32 = WM_USER + 3;
+const WM_SETFONT: u32 = WM_USER + 30;
+const LBS_OWNERDRAWFIXED: u32 = 0x10;
+const LBS_NOINTEGRALHEIGHT: u32 = 0x100;
+const LBS_DISABLENOSCROLL: u32 = 0x800;
+const LBS_HASSTRINGS: u32 = 0x40;
+const CBS_DROPDOWNLIST: u32 = 0x3;
+const BS_OWNERDRAW: u32 = 0x0000_000B;
+const BIF_RETURNONLYFSDIRS: u32 = 0x1;
+const BIF_STATUSTEXT: u32 = 0x4;
+const OFN_EXPLORER: u32 = 0x0008_0000;
+const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+const IDC_ARROW: u32 = 32512;
+const IDYES: i32 = 6;
+
+// Control / timer IDs
+const IDC_LIST: i32 = 101;
+const IDC_COMBO: i32 = 102;
+const IDC_PROGRESS: i32 = 103;
+const IDC_STATUS: i32 = 104;
+const IDC_ADD_FILES: i32 = 105;
+const IDC_ADD_FOLDER: i32 = 106;
+const IDC_REMOVE: i32 = 107;
+const IDC_CLEAR: i32 = 108;
+const IDC_SHRED: i32 = 109;
+const IDC_WIPE: i32 = 110;
+const IDC_CANCEL: i32 = 111;
+const IDC_DRIVE_BADGE: i32 = 112;
+const IDC_RAM: i32 = 113;
+const IDC_HELP: i32 = 114;
+const IDT_TIMER: usize = 1;
+const IDT_RAM_TIMER: usize = 2;
+const IDI_ICON: i32 = 101; // winres IDI_ICON1
+
+// Dark palette
+const C_BG: COLORREF = gdi_rgb(32, 32, 32);
+const C_LIST_BG: COLORREF = gdi_rgb(25, 25, 25);
+const C_LIST_ALT: COLORREF = gdi_rgb(30, 30, 30);
+const C_TEXT: COLORREF = gdi_rgb(230, 230, 230);
+const C_BTN: COLORREF = gdi_rgb(45, 45, 48);
+const C_BTN_PRESSED: COLORREF = gdi_rgb(72, 72, 78);
+const C_BTN_BORDER: COLORREF = gdi_rgb(95, 95, 100);
+const C_SHRED: COLORREF = gdi_rgb(148, 40, 40);
+const C_SHRED_FILL: COLORREF = gdi_rgb(176, 58, 58);
+const C_SHRED_PRESSED: COLORREF = gdi_rgb(190, 52, 52);
+const C_SHRED_BORDER: COLORREF = gdi_rgb(200, 90, 90);
+
+const fn gdi_rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    ((r as u32) | ((g as u32) << 8) | ((b as u32) << 16)) as COLORREF
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+struct State {
+    hwnd: HWND,
+    list: HWND,
+    combo: HWND,
+    progress: HWND,
+    status: HWND,
+    badge: HWND,
+    ram: HWND,
+    font: HGDIOBJ,
+    bg_brush: HGDIOBJ,
+    list_bg_brush: HGDIOBJ,
+    files: Vec<PathBuf>,
+    job: Option<crate::shred::Job>,
+    cancel: Option<Arc<AtomicBool>>,
+    done: usize,
+    total: usize,
+}
+
+unsafe impl Send for State {}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Full explanation of what SHRED and WIPE do, shown by the "?" button.
+unsafe fn show_help(hwnd: HWND) {
+    let text = "SHRED — permanently destroys the selected files and folders:\n\
+• every file is overwritten using the chosen method\n\
+• alternate data streams and the MFT record are scrubbed\n\
+• files locked by other programs are released via Restart Manager\n\
+• anything still in use is deleted on the next reboot\n\n\
+WIPE FREE SPACE — makes files you already deleted unrecoverable:\n\
+• overwrites all free space on the drive, filling it until nearly full\n\
+• on SSDs with TRIM support it sends trim commands instead of writing zeros\n\n\
+METHOD — the overwrite pattern used when shredding:\n\
+• Zero is the fastest; DoD, Schneier and Gutmann use progressively more passes";
+    let t = to_wide(text);
+    let title = to_wide("ShredWin Help");
+    MessageBoxW(hwnd, t.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+}
+
+fn os_to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+// Owner-draw message structs come from Win32::UI::Controls proper
+// (DRAWITEMSTRUCT / MEASUREITEMSTRUCT) — the hand-rolled copies were missing
+// the CtlID field and read every later member off by one, which silently
+// blanked all owner-drawn buttons.
+//
+// Runtime quirks verified empirically (see WM_DRAWITEM below):
+//  - owner-draw BUTTONS send rcItem in button-local coordinates, itemID 0,
+//    and CtlType 4; owner-draw LISTBOX items send parent-client rects and
+//    CtlType 2 — both the inverse of the SDK defines and of intuition, so
+//    buttons vs. list is discriminated by hwndItem, never by CtlType.
+
+// ---------------------------------------------------------------------------
+// Helpers used by the window proc
+// ---------------------------------------------------------------------------
+
+fn state_of(hwnd: HWND) -> Option<&'static mut State> {
+    unsafe {
+        let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+        if p.is_null() {
+            None
+        } else {
+            Some(&mut *p)
+        }
+    }
+}
+
+fn window_text(hwnd: HWND) -> Vec<u16> {
+    unsafe {
+        let len = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(hwnd);
+        let mut buf = vec![0u16; len as usize + 2];
+        let n = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+            hwnd,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+        );
+        buf.truncate(n.max(0) as usize);
+        buf
+    }
+}
+
+fn list_item_text(hwnd: HWND, index: i32) -> Vec<u16> {
+    unsafe {
+        let len = SendMessageW(hwnd, LB_GETTEXTLEN, index as usize, 0).max(0) as usize;
+        let mut buf = vec![0u16; len + 2];
+        SendMessageW(hwnd, LB_GETTEXT, index as usize, buf.as_mut_ptr() as isize);
+        buf.truncate(len);
+        buf
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Themed progress bar: msctls_progress32 paints a white track, which clashes
+// with the dark palette. Subclass it and paint the track + fill ourselves.
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn progress_subproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        // The default progress proc erases with the parent brush before our
+        // track fill lands — a visible flash on every PBM_SETPOS repaint
+        // during a shred run. We paint every pixel in WM_PAINT, so skip it.
+        return 1;
+    }
+    if msg == WM_PAINT {
+        let mut ps = PAINTSTRUCT {
+            hdc: std::ptr::null_mut(),
+            ..Default::default()
+        };
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetClientRect(hwnd, &mut rc);
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        // Double-buffer: compose the whole bar off-screen, then blit it in one
+        // operation. Painting straight to the window DC lets the erase and the
+        // track/fill land in separate frames — that is the visible flash on
+        // every PBM_SETPOS repaint during a shred run.
+        let mdc = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
+        let old = SelectObject(mdc, bmp as HGDIOBJ);
+        // dark track
+        let track = CreateSolidBrush(C_LIST_BG);
+        FillRect(mdc, &rc, track);
+        DeleteObject(track as HGDIOBJ);
+        // fill portion, 2px inset
+        let min = SendMessageW(hwnd, PBM_GETRANGE, 0, 0) as i32;
+        let max = SendMessageW(hwnd, PBM_GETRANGE, 1, 0) as i32;
+        let pos = SendMessageW(hwnd, PBM_GETPOS, 0, 0) as i32;
+        let span = (max - min).max(1);
+        let frac = ((pos - min).clamp(0, span) as f64) / (span as f64);
+        let fill_w = (w as f64 * frac) as i32;
+        if fill_w > 2 {
+            let fill = CreateSolidBrush(C_SHRED_FILL);
+            FillRect(
+                mdc,
+                &RECT { left: 1, top: 1, right: 1 + fill_w, bottom: h - 1 },
+                fill,
+            );
+            DeleteObject(fill as HGDIOBJ);
+        }
+        // 1px border
+        let border = CreateSolidBrush(C_BTN_BORDER);
+        FrameRect(mdc, &rc, border);
+        DeleteObject(border as HGDIOBJ);
+        SelectObject(mdc, old);
+        BitBlt(hdc, 0, 0, w, h, mdc, 0, 0, SRCCOPY);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+fn add_path(st: &mut State, path: PathBuf) {
+    if st.files.iter().any(|f| f == &path) {
+        return;
+    }
+    st.files.push(path);
+    refresh_list(st);
+}
+
+fn refresh_list(st: &mut State) {
+    unsafe {
+        SendMessageW(st.list, LB_RESETCONTENT, 0, 0);
+        for f in &st.files {
+            let w = os_to_wide(f.as_os_str());
+            SendMessageW(st.list, LB_ADDSTRING, 0, w.as_ptr() as isize);
+        }
+        InvalidateRect(st.list, std::ptr::null(), 1);
+    }
+    let n = st.files.len();
+    set_status(
+        st,
+        &format!("{} file{} queued", n, if n == 1 { "" } else { "s" }),
+    );
+    update_badge(st);
+}
+
+/// Refresh the target-drive badge from the first queued path's volume
+/// (cached per drive letter — the probe runs at most once per letter).
+fn update_badge(st: &mut State) {
+    let text = match st.files.first() {
+        Some(p) => {
+            let d = crate::storage_info::for_path(p);
+            d.badge()
+        }
+        None => String::from("—"),
+    };
+    let w = to_wide(&text);
+    unsafe {
+        SetWindowTextW(st.badge, w.as_ptr());
+    }
+}
+
+/// Live physical memory (working set) of this process, in bytes.
+/// Zero-allocation: the counters struct is stack-resident and the call is
+/// a plain psapi query against our own pseudo-handle.
+fn working_set_bytes() -> u64 {
+    let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+    };
+    if ok != 0 {
+        pmc.WorkingSetSize as u64
+    } else {
+        0
+    }
+}
+
+/// Refresh the RAM readout next to the drive badge. Integer arithmetic
+/// only — tenths of a megabyte, no float formatting machinery.
+fn update_ram(st: &mut State) {
+    let tenths = (working_set_bytes() * 10) / (1024 * 1024);
+    let w = to_wide(&format!("RAM {}.{} MB", tenths / 10, tenths % 10));
+    unsafe {
+        SetWindowTextW(st.ram, w.as_ptr());
+    }
+}
+
+fn set_status(st: &mut State, text: &str) {
+    let w = to_wide(text);
+    unsafe {
+        SetWindowTextW(st.status, w.as_ptr());
+    }
+}
+
+fn set_progress(st: &mut State, pos: i32, max: i32) {
+    unsafe {
+        // Only reset the range when it changes; SETRANGE32 forces a full
+        // repaint even when the scale is identical.
+        if SendMessageW(st.progress, PBM_GETRANGE, 1, 0) as i32 != max {
+            SendMessageW(st.progress, PBM_SETRANGE32, 0, max as isize);
+        }
+        SendMessageW(st.progress, PBM_SETPOS, pos.max(0) as usize, 0);
+    }
+}
+
+fn selected_method(st: &State) -> crate::shred::Method {
+    let sel = unsafe { SendMessageW(st.combo, CB_GETCURSEL, 0, 0) };
+    match sel {
+        0 => crate::shred::Method::Zero,
+        1 => crate::shred::Method::Dod,
+        2 => crate::shred::Method::Schneier,
+        3 => crate::shred::Method::Gutmann,
+        _ => crate::shred::Method::Dod,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Job plumbing
+// ---------------------------------------------------------------------------
+
+fn drain_events(st: &mut State) {
+    if st.job.is_none() {
+        return;
+    }
+    let mut finished = None;
+    loop {
+        // Scope the borrow of st.job so event handling can mutate st.
+        let ev = match st.job.as_mut() {
+            Some(j) => match j.rx.try_recv() {
+                Ok(e) => e,
+                Err(_) => break,
+            },
+            None => break,
+        };
+        use crate::shred::Event::*;
+        match ev {
+            FileStart(p) => {
+                let name = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.display().to_string());
+                set_status(st, &name);
+            }
+            FileDone { .. } => {
+                st.done += 1;
+                set_progress(st, st.done as i32, st.total.max(1) as i32);
+                set_status(st, &format!("{} / {} files done", st.done, st.total));
+            }
+            Log(msg) => set_status(st, &msg),
+            Finished { report, cancelled } => {
+                finished = Some((report, cancelled));
+                break;
+            }
+        }
+    }
+    if let Some((report, cancelled)) = finished {
+        if let Some(j) = st.job.take() {
+            let _ = j.join.map(|h| h.join());
+        }
+        st.cancel = None;
+        let (ok, fail, bytes) = match &report {
+            crate::shred::Report::Shred(r) => (r.ok_count(), r.fail_count(), r.bytes_written),
+            crate::shred::Report::Free(r) => (r.temp_files, 0, r.bytes_written),
+        };
+        st.total = 0;
+        st.done = 0;
+        set_progress(st, 0, 1);
+        let summary = if cancelled {
+            format!(
+                "Cancelled — {} ok, {fail} failed, {} written",
+                ok,
+                crate::shred::fmt_bytes(bytes)
+            )
+        } else {
+            match report {
+                crate::shred::Report::Shred(_) => format!(
+                    "Done — {ok} ok, {fail} failed, {} written",
+                    crate::shred::fmt_bytes(bytes)
+                ),
+                crate::shred::Report::Free(r) if r.retrim => format!(
+                    "Done — volume DSM retrim over {} (TRIM)",
+                    crate::shred::fmt_bytes(bytes)
+                ),
+                crate::shred::Report::Free(_) => format!(
+                    "Done — {} written in {ok} temp file(s)",
+                    crate::shred::fmt_bytes(bytes)
+                ),
+            }
+        };
+        set_status(st, &summary);
+    }
+}
+
+fn start_shred(st: &mut State) {
+    if st.files.is_empty() {
+        set_status(st, "Add files or folders first.");
+        return;
+    }
+    if st.job.is_some() {
+        return;
+    }
+    let n = st.files.len();
+    let method = selected_method(st);
+    let question = format!(
+        "Shred {n} file{} permanently?\n\nMethod: {}\n\nSSD/NVMe wear-leveling may remap the \
+         physical pages behind a shredded file; for flash, combine with BitLocker or an \
+         ATA/NVMe SANITIZE command for full assurance.",
+        if n == 1 { "" } else { "s" },
+        method.label(),
+    );
+    if !confirm(st, &question) {
+        return;
+    }
+    let cfg = crate::shred::ShredConfig {
+        method,
+        schedule_reboot: true,
+        verify: true,
+        force_multipass: false,
+        force_zerofill: false,
+    };
+    let files = crate::shred::collect_files(&st.files);
+    let dir_targets: Vec<std::path::PathBuf> = st
+        .files
+        .iter()
+        .filter(|p| p.is_dir())
+        .cloned()
+        .collect();
+    let job = crate::shred::start_shred_job(files, dir_targets, cfg, None);
+    st.cancel = Some(job.cancel.clone());
+    st.total = job.total;
+    st.done = 0;
+    set_progress(st, 0, job.total.max(1) as i32);
+    st.job = Some(job);
+    unsafe {
+        SetTimer(st.hwnd, IDT_TIMER, 150, None);
+    }
+}
+
+fn start_wipe(st: &mut State) {
+    if st.job.is_some() {
+        return;
+    }
+    let root = st
+        .files
+        .first()
+        .map(|f| volume_root(f))
+        .unwrap_or_else(|| PathBuf::from("C:\\"));
+    let question = format!(
+        "Wipe all free space on {}?\n\nMethod: {}\n\nEvery unallocated cluster on the volume \
+         gets overwritten until it is within 50 MiB of full.",
+        root.display(),
+        selected_method(st).label(),
+    );
+    if !confirm(st, &question) {
+        return;
+    }
+    let cfg = crate::shred::ShredConfig {
+        method: selected_method(st),
+        schedule_reboot: true,
+        verify: true,
+        force_multipass: false,
+        force_zerofill: false,
+    };
+    let job = crate::shred::start_free_space_job(root, cfg);
+    st.cancel = Some(job.cancel.clone());
+    st.total = 0;
+    st.done = 0;
+    set_progress(st, 0, 1);
+    st.job = Some(job);
+    unsafe {
+        SetTimer(st.hwnd, IDT_TIMER, 150, None);
+    }
+}
+
+fn confirm(st: &mut State, text: &str) -> bool {
+    let t = to_wide(text);
+    let c = to_wide("ShredWin");
+    unsafe { MessageBoxW(st.hwnd, t.as_ptr(), c.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES }
+}
+
+fn volume_root(p: &std::path::Path) -> PathBuf {
+    unsafe {
+        let w = os_to_wide(p.as_os_str());
+        let mut buf = [0u16; 600];
+        let len = GetFullPathNameW(w.as_ptr(), buf.len() as u32, buf.as_mut_ptr(), std::ptr::null_mut());
+        if len > 0 {
+            let s = String::from_utf16_lossy(&buf[..len as usize]);
+            if s.len() >= 3 && s.as_bytes()[1] == b':' {
+                return PathBuf::from(format!("{}\\", &s[..2]));
+            }
+        }
+        PathBuf::from("C:\\")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File / folder pickers
+// ---------------------------------------------------------------------------
+
+unsafe fn pick_files(st: &mut State) {
+    let mut buf = vec![0u16; 65536];
+    let filter = to_wide("All Files\0*.*\0");
+    let title = to_wide("Select files to shred");
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = st.hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT;
+
+    if GetOpenFileNameW(&mut ofn) == FALSE {
+        return;
+    }
+
+    let first_end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if first_end == 0 {
+        return;
+    }
+    let single = buf[first_end] == 0;
+    if single {
+        let path = String::from_utf16_lossy(&buf[..first_end]);
+        add_path(st, PathBuf::from(path));
+    } else {
+        // OFN_EXPLORER multi-select layout: "dir\0name1\0name2\0"
+        let dir = String::from_utf16_lossy(&buf[..first_end]);
+        let dtest: Vec<u16> = dir.encode_utf16().chain(std::iter::once(0)).collect();
+        let attrs = GetFileAttributesW(dtest.as_ptr());
+        if attrs == INVALID_FILE_ATTRIBUTES || attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            let path = String::from_utf16_lossy(&buf[..first_end]);
+            add_path(st, PathBuf::from(path));
+        } else {
+            let mut i = first_end + 1;
+            while i < buf.len() {
+                if buf[i] == 0 {
+                    i += 1;
+                    continue;
+                }
+                let end = buf[i..]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .map(|p| i + p)
+                    .unwrap_or(buf.len());
+                let name = String::from_utf16_lossy(&buf[i..end]);
+                add_path(st, PathBuf::from(&dir).join(name));
+                i = end + 1;
+            }
+        }
+    }
+}
+
+unsafe fn pick_folder(st: &mut State) {
+    let title = to_wide("Select a folder to shred");
+    let mut bi: BROWSEINFOW = std::mem::zeroed();
+    bi.hwndOwner = st.hwnd;
+    bi.lpszTitle = title.as_ptr();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_STATUSTEXT;
+
+    let pidl = SHBrowseForFolderW(&bi);
+    if pidl.is_null() {
+        return;
+    }
+    let mut path_buf = [0u16; 1024];
+    if SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) != FALSE {
+        let path = String::from_utf16_lossy(&path_buf);
+        if !path.is_empty() {
+            add_path(st, PathBuf::from(path));
+        }
+    }
+    CoTaskMemFree(pidl as *const c_void);
+}
+
+// ---------------------------------------------------------------------------
+// Window proc
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: LPARAM) -> LRESULT {
+    let mut result: LRESULT = 0;
+    let mut handled = false;
+    let mut st = state_of(hwnd);
+
+    match msg {
+        WM_DROPFILES => {
+            let hdrop = wp as HANDLE;
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+            let mut buf = [0u16; 1024];
+            for i in 0..count {
+                let n = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                if n > 0 {
+                    let path = String::from_utf16_lossy(&buf[..n as usize]);
+                    if let Some(s) = st.as_mut() {
+                        add_path(s, PathBuf::from(path));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            handled = true;
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as i32;
+            if let Some(st) = st {
+                match id {
+                    IDC_ADD_FILES => pick_files(st),
+                    IDC_ADD_FOLDER => pick_folder(st),
+                    IDC_REMOVE => {
+                        let sel = SendMessageW(st.list, LB_GETCURSEL, 0, 0);
+                        if sel >= 0 && (sel as usize) < st.files.len() {
+                            st.files.remove(sel as usize);
+                            refresh_list(st);
+                        }
+                        handled = true;
+                    }
+                    IDC_CLEAR => {
+                        st.files.clear();
+                        refresh_list(st);
+                        handled = true;
+                    }
+                    IDC_SHRED => {
+                        start_shred(st);
+                        handled = true;
+                    }
+                    IDC_WIPE => {
+                        start_wipe(st);
+                        handled = true;
+                    }
+                    IDC_CANCEL => {
+                        if let Some(c) = &st.cancel {
+                            c.store(true, Ordering::Relaxed);
+                        }
+                        handled = true;
+                    }
+                    IDC_HELP => {
+                        show_help(hwnd);
+                        handled = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        WM_TIMER => {
+            if let Some(st) = st {
+                if wp == IDT_RAM_TIMER {
+                    update_ram(st);
+                } else {
+                    drain_events(st);
+                    update_ram(st);
+                }
+            }
+            handled = true;
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lp as *const DRAWITEMSTRUCT);
+            let hdc = dis.hDC;
+            // Owner-draw quirks (verified empirically): listbox items send
+            // parent-client-coordinate rects; buttons send item-window-LOCAL
+            // rects with a DC whose origin is the button itself. Owner-draw
+            // buttons also carry itemID 0, and runtime CtlType is inverted
+            // vs. the SDK defines (listbox=2, button=4) — discriminate by
+            // hwndItem instead of CtlType.
+            let is_list = st.as_ref().is_some_and(|s| dis.hwndItem == s.list);
+            let r = if is_list {
+                let mut pts = [
+                    POINT { x: dis.rcItem.left, y: dis.rcItem.top },
+                    POINT { x: dis.rcItem.right, y: dis.rcItem.bottom },
+                ];
+                unsafe {
+                    windows_sys::Win32::Graphics::Gdi::MapWindowPoints(
+                        dis.hwndItem,
+                        hwnd,
+                        pts.as_mut_ptr(),
+                        2,
+                    );
+                }
+                RECT {
+                    left: pts[0].x,
+                    top: pts[0].y,
+                    right: pts[1].x,
+                    bottom: pts[1].y,
+                }
+            } else {
+                dis.rcItem
+            };
+            if !is_list {
+                let pressed = dis.itemState & ODS_SELECTED != 0;
+                let is_shred = dis.hwndItem == GetDlgItem(hwnd, IDC_SHRED);
+                let (fill, border) = if is_shred {
+                    if pressed { (C_SHRED_PRESSED, C_SHRED_BORDER) } else { (C_SHRED, C_SHRED_BORDER) }
+                } else if pressed { (C_BTN_PRESSED, C_BTN_BORDER) } else { (C_BTN, C_BTN_BORDER) };
+                let inner = RECT {
+                    left: r.left + 1,
+                    top: r.top + 1,
+                    right: r.right - 1,
+                    bottom: r.bottom - 1,
+                };
+                let brush = CreateSolidBrush(fill);
+                FillRect(hdc, &inner, brush);
+                DeleteObject(brush as HGDIOBJ);
+                let bbrush = CreateSolidBrush(border);
+                FrameRect(hdc, &RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, bbrush);
+                DeleteObject(bbrush as HGDIOBJ);
+                if let Some(st) = st {
+                    let old = SelectObject(hdc, st.font);
+                    SetBkMode(hdc, BK_MODE_TRANSPARENT);
+                    SetTextColor(hdc, C_TEXT);
+                    let title = window_text(dis.hwndItem);
+                    let mut tr = r;
+                    DrawTextW(
+                        hdc,
+                        title.as_ptr(),
+                        title.len() as i32,
+                        &mut tr,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                    SelectObject(hdc, old);
+                }
+            } else {
+                let bg = if dis.itemID % 2 == 1 { C_LIST_ALT } else { C_LIST_BG };
+                let brush = CreateSolidBrush(bg);
+                FillRect(hdc, &r, brush);
+                DeleteObject(brush as HGDIOBJ);
+                if let Some(st) = st {
+                    let text = list_item_text(dis.hwndItem, dis.itemID as i32);
+                    let old = SelectObject(hdc, st.font);
+                    SetBkMode(hdc, BK_MODE_TRANSPARENT);
+                    SetTextColor(hdc, C_TEXT);
+                    let s = text;
+                    let mut tr = RECT {
+                        left: r.left + 6,
+                        top: r.top,
+                        right: r.right - 4,
+                        bottom: r.bottom,
+                    };
+                    DrawTextW(
+                        hdc,
+                        s.as_ptr(),
+                        s.len() as i32,
+                        &mut tr,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    SelectObject(hdc, old);
+                }
+            }
+            result = 1;
+            handled = true;
+        }
+        WM_MEASUREITEM => {
+            let mi = &mut *(lp as *mut MEASUREITEMSTRUCT);
+            mi.itemHeight = 22;
+            result = 1;
+            handled = true;
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = wp as HDC;
+            SetTextColor(hdc, C_TEXT);
+            SetBkColor(hdc, C_BG);
+            result = match st {
+                Some(s) => s.bg_brush as isize,
+                None => GetStockObject(9) as isize, // WHITE_BRUSH fallback
+            };
+            handled = true;
+        }
+        WM_CTLCOLORLISTBOX => {
+            // dark background for the empty area below owner-drawn items
+            let hdc = wp as HDC;
+            SetTextColor(hdc, C_TEXT);
+            SetBkColor(hdc, C_LIST_BG);
+            result = match st {
+                Some(s) => s.list_bg_brush as isize,
+                None => GetStockObject(9) as isize,
+            };
+            handled = true;
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, IDT_TIMER);
+            KillTimer(hwnd, IDT_RAM_TIMER);
+            PostQuitMessage(0);
+            result = 0;
+            handled = true;
+        }
+        _ => {}
+    }
+
+    if handled {
+        result
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry
+// ---------------------------------------------------------------------------
+
+pub fn run(paths: &[PathBuf]) {
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class_name = to_wide("ShredWinMain");
+        let bg_brush = CreateSolidBrush(C_BG);
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: LoadIconW(std::ptr::null_mut(), mi_resource(IDI_ICON)),
+            hCursor: LoadCursorW(std::ptr::null_mut(), mi_resource(IDC_ARROW as i32)),
+            hbrBackground: bg_brush,
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        // Client area 520 x 480.
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: 520,
+            bottom: 480,
+        };
+        let base_style = WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX;
+        AdjustWindowRectEx(&mut wr, base_style, 0, WS_EX_WINDOWEDGE);
+        let w = wr.right - wr.left;
+        let h = wr.bottom - wr.top;
+
+        let title = to_wide("ShredWin");
+        let hwnd = CreateWindowExW(
+            WS_EX_WINDOWEDGE,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            base_style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            w,
+            h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        // Dark titlebar.
+        let dark: i32 = 1;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &dark as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let font = CreateFontW(
+            20,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            to_wide("Segoe UI").as_ptr(),
+        );
+
+        // State lives for the whole process (leaked on purpose).
+        let list_bg_brush = CreateSolidBrush(C_LIST_BG);
+        let state = Box::new(State {
+            hwnd,
+            list: std::ptr::null_mut(),
+            combo: std::ptr::null_mut(),
+            progress: std::ptr::null_mut(),
+            status: std::ptr::null_mut(),
+            badge: std::ptr::null_mut(),
+            ram: std::ptr::null_mut(),
+            font,
+            bg_brush: bg_brush as HGDIOBJ,
+            list_bg_brush: list_bg_brush as HGDIOBJ,
+            files: paths.to_vec(),
+            job: None,
+            cancel: None,
+            done: 0,
+            total: 0,
+        });
+        let state_ptr: *mut State = Box::leak(state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        let s = &mut *state_ptr;
+
+        // ---- controls ----
+        let button = |text: &str, id: i32, x: i32, y: i32, bw: i32, bh: i32| -> HWND {
+            let t = to_wide(text);
+            CreateWindowExW(
+                0,
+                to_wide("BUTTON").as_ptr(),
+                t.as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                x,
+                y,
+                bw,
+                bh,
+                hwnd,
+                id as HANDLE,
+                hinst,
+                std::ptr::null_mut(),
+            )
+        };
+        let label = |text: &str, x: i32, y: i32, lw: i32, id: i32| -> HWND {
+            let t = to_wide(text);
+            CreateWindowExW(
+                0,
+                to_wide("STATIC").as_ptr(),
+                t.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                x,
+                y,
+                lw,
+                20,
+                hwnd,
+                id as HANDLE,
+                hinst,
+                std::ptr::null_mut(),
+            )
+        };
+
+        label("Targets", 12, 8, 90, 0);
+        s.badge = label("—", 100, 8, 290, IDC_DRIVE_BADGE);
+        s.ram = label("RAM —", 396, 8, 112, IDC_RAM);
+        s.list = CreateWindowExW(
+            0,
+            to_wide("LISTBOX").as_ptr(),
+            std::ptr::null(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_VSCROLL
+                | WS_TABSTOP
+                | LBS_OWNERDRAWFIXED
+                | LBS_NOINTEGRALHEIGHT
+                | LBS_DISABLENOSCROLL
+                | LBS_HASSTRINGS,
+            12,
+            30,
+            496,
+            260,
+            hwnd,
+            IDC_LIST as HANDLE,
+            hinst,
+            std::ptr::null_mut(),
+        );
+        SendMessageW(s.list, LB_SETITEMHEIGHT, 0, 22);
+
+        button("Add Files", IDC_ADD_FILES, 12, 298, 114, 32);
+        button("Add Folder", IDC_ADD_FOLDER, 132, 298, 130, 32);
+        button("Remove", IDC_REMOVE, 268, 298, 102, 32);
+        button("Clear", IDC_CLEAR, 376, 298, 90, 32);
+        button("?", IDC_HELP, 472, 298, 36, 32);
+
+        label("Method", 12, 344, 60, 0);
+        s.combo = CreateWindowExW(
+            0,
+            to_wide("COMBOBOX").as_ptr(),
+            std::ptr::null(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+            74,
+            340,
+            236,
+            300,
+            hwnd,
+            IDC_COMBO as HANDLE,
+            hinst,
+            std::ptr::null_mut(),
+        );
+        for m in [
+            crate::shred::Method::Zero,
+            crate::shred::Method::Dod,
+            crate::shred::Method::Schneier,
+            crate::shred::Method::Gutmann,
+        ] {
+            let t = to_wide(m.label());
+            SendMessageW(s.combo, CB_ADDSTRING, 0, t.as_ptr() as isize);
+        }
+        SendMessageW(s.combo, CB_SETCURSEL, 1, 0);
+
+        s.status = label("Ready", 316, 344, 192, IDC_STATUS);
+
+        s.progress = CreateWindowExW(
+            0,
+            to_wide("msctls_progress32").as_ptr(),
+            std::ptr::null(),
+            WS_CHILD | WS_VISIBLE,
+            12,
+            382,
+            496,
+            16,
+            hwnd,
+            IDC_PROGRESS as HANDLE,
+            hinst,
+            std::ptr::null_mut(),
+        );
+        SendMessageW(s.progress, PBM_SETRANGE32, 0, 1);
+        SendMessageW(s.progress, PBM_SETPOS, 0, 0);
+        SetWindowSubclass(s.progress, Some(progress_subproc), 0, 0);
+
+        button("SHRED", IDC_SHRED, 12, 432, 250, 38);
+        button("Wipe Free Space", IDC_WIPE, 270, 432, 150, 38);
+        button("Cancel", IDC_CANCEL, 428, 432, 80, 38);
+
+        // font pass
+        for id in [
+            IDC_ADD_FILES,
+            IDC_ADD_FOLDER,
+            IDC_REMOVE,
+            IDC_CLEAR,
+            IDC_SHRED,
+            IDC_WIPE,
+            IDC_CANCEL,
+            IDC_HELP,
+        ] {
+            let child = GetDlgItem(hwnd, id);
+            if !child.is_null() {
+                SendMessageW(child, WM_SETFONT, font as usize, TRUE as isize);
+            }
+        }
+        for c in [s.list, s.combo, s.status] {
+            SendMessageW(c, WM_SETFONT, font as usize, TRUE as isize);
+        }
+        // statics get the font too
+        let mut child = GetWindow(hwnd, 5); // GW_CHILD
+        while !child.is_null() {
+            SendMessageW(child, WM_SETFONT, font as usize, TRUE as isize);
+            child = GetWindow(child, 2); // GW_HWNDNEXT
+        }
+
+        // drag and drop
+        DragAcceptFiles(hwnd, 1);
+
+        if !s.files.is_empty() {
+            refresh_list(s);
+        }
+
+        ShowWindow(hwnd, SW_SHOWDEFAULT);
+        UpdateWindow(hwnd);
+
+        // Live RAM readout: 500 ms tick, always on (the 150 ms job timer
+        // also refreshes it while a shred/wipe runs).
+        SetTimer(hwnd, IDT_RAM_TIMER, 500, None);
+        update_ram(s);
+
+        // message loop
+        let mut msg: MSG = std::mem::zeroed();
+        while windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+    }
+}

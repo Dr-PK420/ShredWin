@@ -1,0 +1,734 @@
+//! Headless CLI mode: hand-rolled argument parsing (no clap), a simple
+//! console progress bar (no indicatif), confirmation prompts and exit codes.
+//! Never touches the GUI when a subcommand or --cli is present.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::menu;
+use crate::shred::{
+    self, collect_files, is_recycle_bin_target, recycle_bin_targets, start_free_space_job,
+    start_shred_job, Event, Method, Report, ShredConfig,
+};
+use crate::storage_info::{self, DriveKind};
+
+const VERSION: &str = "2.1.0";
+
+// ---------------------------------------------------------------------------
+// Mode detection
+// ---------------------------------------------------------------------------
+
+/// True when the command line requests headless mode: a known subcommand,
+/// any flag-style invocation (--cli/--help/-V/--shred/--wipe-free/...), or
+/// `--cli` with bare target paths.
+pub fn detect_cli(args: &[OsString]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    let first = |a: &OsString| a.to_string_lossy().to_lowercase();
+    for (i, a) in args.iter().enumerate() {
+        let s = first(a);
+        // Explicit headless switches.
+        if s == "--cli" || s == "-h" || s == "--help" || s == "-v" || s == "-V" || s == "--version"
+        {
+            return true;
+        }
+        // Subcommand-style words.
+        if matches!(
+            s.as_str(),
+            "shred"
+                | "shred-bin"
+                | "wipe-free"
+                | "install-context-menu"
+                | "install"
+                | "uninstall-context-menu"
+                | "uninstall"
+                | "help"
+        ) {
+            return true;
+        }
+        // Flag-style invocation: --shred, --wipe-free, --install-menu,
+        // --uninstall-menu, or any option token outside the first position.
+        if s.starts_with("--") && s != "--" {
+            return true;
+        }
+        // `--cli <paths>`: first non-dash arg after the switch.
+        if i > 0 && args[i - 1].to_string_lossy() == "--cli" && !s.starts_with('-') {
+            return true;
+        }
+        // First bare token anywhere with --cli present.
+        if !s.starts_with('-')
+            && args.iter().any(|x| x.to_string_lossy() == "--cli")
+            && i == args.iter().position(|x| !x.to_string_lossy().starts_with('-')).unwrap_or(usize::MAX)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cmd {
+    Shred,
+    ShredBin,
+    WipeFree,
+    InstallMenu,
+    UninstallMenu,
+    Help,
+    /// GUI-style launch forced headless via --cli (shred bare paths).
+    Paths,
+}
+
+struct Parsed {
+    cmd: Cmd,
+    paths: Vec<PathBuf>,
+    method: Method,
+    force: bool,
+    reboot: bool,
+    threads: Option<usize>,
+    verify: bool,
+    force_multipass: bool,
+    force_zerofill: bool,
+}
+
+enum Tok {
+    Flag(String),
+    Path(PathBuf),
+}
+
+fn parse_method(s: &str) -> Option<Method> {
+    Method::parse(s)
+}
+
+fn parse(args: &[OsString]) -> Parsed {
+    let mut p = Parsed {
+        cmd: Cmd::Paths,
+        paths: Vec::new(),
+        method: Method::Dod,
+        force: false,
+        reboot: false,
+        threads: None,
+        verify: true,
+        force_multipass: false,
+        force_zerofill: false,
+    };
+
+    let mut toks: Vec<Tok> = Vec::new();
+    for a in args {
+        let s = a.to_string_lossy().to_string();
+        if s.starts_with('-') && s != "-" {
+            toks.push(Tok::Flag(s.to_lowercase()));
+        } else {
+            toks.push(Tok::Path(PathBuf::from(a)));
+        }
+    }
+
+    let mut i = 0usize;
+    let value = |i: &usize, toks: &[Tok]| -> Option<String> {
+        if *i + 1 < toks.len() {
+            if let Tok::Path(v) = &toks[*i + 1] {
+                return Some(v.to_string_lossy().to_string());
+            }
+        }
+        None
+    };
+
+    while i < toks.len() {
+        let t = &toks[i];
+        if let Tok::Flag(f) = t {
+            let f = f.as_str();
+            match f {
+                "--cli" | "--headless" => {}
+                "--help" | "-h" => p.cmd = Cmd::Help,
+                "shred" | "--shred" => p.cmd = Cmd::Shred,
+                "shred-bin" | "shredbin" => p.cmd = Cmd::ShredBin,
+                "wipe-free" | "--wipe-free" => p.cmd = Cmd::WipeFree,
+                "install-context-menu" | "install" | "--install-menu" => p.cmd = Cmd::InstallMenu,
+                "uninstall-context-menu" | "uninstall" | "--uninstall-menu" => {
+                    p.cmd = Cmd::UninstallMenu
+                }
+                "help" => p.cmd = Cmd::Help,
+                "-f" | "--force" | "-y" | "--yes" => p.force = true,
+                "--reboot" | "--schedule-reboot" => p.reboot = true,
+                "--no-verify" => p.verify = false,
+                "--force-multipass" => p.force_multipass = true,
+                "--force-zerofill" => p.force_zerofill = true,
+                "--method" | "-m" => {
+                    if let Some(v) = value(&i, &toks) {
+                        match parse_method(&v) {
+                            Some(m) => p.method = m,
+                            None => eprintln!("unknown method: {v}"),
+                        }
+                        i += 1;
+                    }
+                }
+                "-t" | "--threads" => {
+                    if let Some(v) = value(&i, &toks) {
+                        p.threads = v.parse::<usize>().ok();
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+        } else if let Tok::Path(pb) = t {
+            // Bare command word (shred / wipe-free / install / ...) in the
+            // subcommand position; a path with separators is never a command.
+            let s = pb.to_string_lossy().to_lowercase();
+            let is_cmd = pb.components().count() == 1
+                && matches!(
+                    s.as_str(),
+                    "shred"
+                        | "shred-bin"
+                        | "wipe-free"
+                        | "install-context-menu"
+                        | "install"
+                        | "uninstall-context-menu"
+                        | "uninstall"
+                        | "help"
+                );
+            if is_cmd && p.cmd == Cmd::Paths {
+                p.cmd = match s.as_str() {
+                    "shred" => Cmd::Shred,
+                    "shred-bin" => Cmd::ShredBin,
+                    "wipe-free" => Cmd::WipeFree,
+                    "install-context-menu" | "install" => Cmd::InstallMenu,
+                    "uninstall-context-menu" | "uninstall" => Cmd::UninstallMenu,
+                    "help" => Cmd::Help,
+                    _ => Cmd::Paths,
+                };
+            } else {
+                p.paths.push(pb.clone());
+            }
+        }
+        i += 1;
+    }
+
+    // Version was requested via early return only for the flag form; keep it.
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Help
+// ---------------------------------------------------------------------------
+
+fn print_help() {
+    println!(
+        r#"shredwin {VERSION} — permanent file, folder and free-space destruction
+
+Usage:
+  shredwin.exe                          open the GUI (registers the context
+                                        menu automatically on first run)
+  shredwin.exe shred <paths...>         shred files and folders
+  shredwin.exe shred-bin                secure-empty every Recycle Bin
+  shredwin.exe wipe-free <path>         wipe free space on a volume
+  shredwin.exe install-context-menu     register "Shred Permanently" (elevated)
+  shredwin.exe uninstall-context-menu   remove the registration
+  shredwin.exe --cli shred <paths...>   headless shred of bare paths
+  shredwin.exe --shred <paths...>       flag-style shred
+  shredwin.exe --wipe-free <path>       flag-style free-space wipe
+
+Options:
+  --method <zero|dod|schneier|gutmann>  sanitization method (aliases: 1/3/7/35)
+  -f, --force                           skip the confirmation prompt
+  --reboot                              schedule locked files for reboot-delete
+  -t, --threads <n>                     worker thread count
+  --no-verify                           disable read-back verification
+  --force-multipass                     keep multi-pass patterns on SSDs
+                                        (default: 1-pass random + TRIM)
+  --force-zerofill                      force the zero-fill free-space wipe
+                                        (default: DSM retrim on TRIM volumes)
+  -h, --help                            this help
+  -V, --version                         version
+
+Targets named $Recycle.Bin route to a secure empty of every bin.
+Protected shells (Desktop, Start Menu, bare drive roots) are skipped.
+
+Examples:
+  shredwin.exe shred C:\temp\junk -f
+  shredwin.exe shred-bin -f
+  shredwin.exe wipe-free D:\ --method schneier
+  shredwin.exe install"#
+    );
+}
+
+/// One-line drive profile printout before a job starts.
+fn print_drive_line(d: &storage_info::DriveInfo) {
+    let l = d.letter as char;
+    let note = match d.kind {
+        DriveKind::Ssd if d.trim => format!(
+            "SSD + TRIM → 1-pass random overwrite is safe (wear-leveling may remap \
+             physical pages; --force-multipass keeps full passes)"
+        ),
+        DriveKind::Ssd => format!(
+            "SSD without TRIM → 1-pass random overwrite (no page deallocation hint; \
+             --force-multipass keeps full passes)"
+        ),
+        DriveKind::Hdd => "HDD → full multi-pass".to_string(),
+        DriveKind::Unknown => {
+            println!("Target drive {l}: type not reported");
+            return;
+        }
+    };
+    println!("Target drive {l}: {note}");
+}
+
+fn print_ssd_disclaimer() {
+    println!(
+        r#"┌─────────────────────────────────────────────────────────────────────────────┐
+│  SSD / NVMe NOTE                                                            │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  Wear-leveling may remap the physical pages behind a file you shred:        │
+│  • Over-provisioning reserves areas the OS never addresses.                 │
+│  • TRIM/GC may already have invalidated the underlying pages.               │
+│  For SSDs, combine with BitLocker (crypto-erase via key destruction) or     │
+│  an ATA/NVMe SANITIZE command for full assurance. Free-space wipes also     │
+│  depend on the filesystem not reporting compressed/sparse regions.          │
+└─────────────────────────────────────────────────────────────────────────────┘"#
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Confirmation
+// ---------------------------------------------------------------------------
+
+fn confirm(question: &str) -> bool {
+    // Only prompt when stdin is a real console. Piped/redirected/absent
+    // stdin means an automation context (context-menu verb, script, pipe)
+    // where EOF would otherwise abort the job — proceed instead.
+    if !crate::win32fs::stdin_is_console() {
+        return true;
+    }
+    print!("{question} [y/N] ");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+// ---------------------------------------------------------------------------
+// Console progress bar (hand-rolled)
+// ---------------------------------------------------------------------------
+
+struct Bar {
+    width: usize,
+    last_bytes: u64,
+    last_tick: Instant,
+    drawn: String,
+}
+
+impl Bar {
+    fn new() -> Self {
+        Self {
+            width: 36,
+            last_bytes: 0,
+            last_tick: Instant::now(),
+            drawn: String::new(),
+        }
+    }
+
+    fn speed(&mut self, written: u64) -> String {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f64();
+        let mut rate = 0f64;
+        if dt >= 0.5 {
+            rate = (written - self.last_bytes) as f64 / dt;
+            self.last_bytes = written;
+            self.last_tick = now;
+        }
+        if rate >= 1.0 {
+            format!("{}/s", shred::fmt_bytes(rate as u64))
+        } else {
+            String::new()
+        }
+    }
+
+    fn draw(&mut self, done: usize, total: usize, label: &str, written: u64) {
+        let filled = if total > 0 {
+            (done * self.width) / total
+        } else {
+            0
+        };
+        let mut bar = String::with_capacity(self.width + 24);
+        bar.push('[');
+        for i in 0..self.width {
+            bar.push(if i < filled { '█' } else { '░' });
+        }
+        bar.push(']');
+        let pct = if total > 0 {
+            (done * 100) / total
+        } else {
+            0
+        };
+        let rate = self.speed(written);
+        let line = format!(
+            "\r{bar} {pct:>3}% {done}/{total} {}  {}{}        ",
+            shred::fmt_bytes(written),
+            label,
+            if rate.is_empty() { String::new() } else { format!(" {rate}") }
+        );
+        let mut out = io::stdout();
+        let _ = out.write_all(line.as_bytes());
+        let _ = out.flush();
+        self.drawn = line;
+    }
+}
+
+fn clear_line() {
+    let mut out = io::stdout();
+    let _ = out.write_all(b"\r\x1b[K");
+    let _ = out.flush();
+}
+
+// ---------------------------------------------------------------------------
+// Job draining
+// ---------------------------------------------------------------------------
+
+fn drain_shred(mut job: shred::Job, _label: &str) -> i32 {
+    let mut bar = Bar::new();
+    let mut done = 0usize;
+    let mut written = 0u64;
+    let mut current = String::from("-");
+    let mut last_log: Option<String> = None;
+    let mut failures = 0usize;
+
+    loop {
+        // Batch the queue so the bar only redraws at ~20 Hz.
+        match job.rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ev) => match ev {
+                Event::FileStart(p) => {
+                    current = truncate_path(&p, 42);
+                    bar.draw(done, job.total, &current, written);
+                }
+                Event::FileDone { result, .. } => {
+                    done += 1;
+                    written += result.written;
+                    if !result.ok() {
+                        failures += 1;
+                    }
+                }
+                Event::Log(msg) => {
+                    last_log = Some(msg);
+                }
+                Event::Finished { report, cancelled } => {
+                    clear_line();
+                    match report {
+                        Report::Shred(r) => {
+                            println!(
+                                "done: {} ok, {} failed — {} written in {:.1}s{}",
+                                r.ok_count(),
+                                r.fail_count(),
+                                shred::fmt_bytes(r.bytes_written),
+                                r.elapsed.as_secs_f64(),
+                                if cancelled { " (cancelled)" } else { "" }
+                            );
+                            for res in &r.results {
+                                if !res.ok() {
+                                    println!("  FAIL {} — {}", res.path.display(), res.error.as_deref().unwrap_or("?"));
+                                } else if res.locked || res.reboot_scheduled {
+                                    println!(
+                                        "  reboot-delete: {} (locked{})",
+                                        res.path.display(),
+                                        if res.reboot_scheduled { "" } else { "?" }
+                                    );
+                                }
+                            }
+                        }
+                        Report::Free(r) => {
+                            if r.retrim {
+                                println!(
+                                    "done: volume DSM retrim over {} in {:.1}s{}",
+                                    shred::fmt_bytes(r.bytes_written),
+                                    r.elapsed.as_secs_f64(),
+                                    if cancelled { " (cancelled)" } else { "" }
+                                );
+                            } else {
+                                println!(
+                                    "done: {} written across {} temp files in {:.1}s{}",
+                                    shred::fmt_bytes(r.bytes_written),
+                                    r.temp_files,
+                                    r.elapsed.as_secs_f64(),
+                                    if cancelled { " (cancelled)" } else { "" }
+                                );
+                            }
+                        }
+                    }
+                    if job.join.take().map(|h| h.join().is_err()).unwrap_or(false) {
+                        println!("  worker panicked");
+                        return 1;
+                    }
+                    return if cancelled || (failures > 0 && done == failures) {
+                        1
+                    } else if failures > 0 {
+                        1
+                    } else {
+                        0
+                    };
+                }
+            },
+            Err(_) => {
+                bar.draw(done, job.total, &current, written);
+            }
+        }
+        if let Some(msg) = last_log.take() {
+            clear_line();
+            println!("  [log] {msg}");
+            bar.draw(done, job.total, &current, written);
+        }
+    }
+}
+
+fn truncate_path(p: &Path, max: usize) -> String {
+    let s = p.display().to_string();
+    if s.chars().count() <= max {
+        return s;
+    }
+    let tail: String = s
+        .chars()
+        .rev()
+        .take(max.saturating_sub(3))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("...{tail}")
+}
+
+// ---------------------------------------------------------------------------
+// Command implementations
+// ---------------------------------------------------------------------------
+
+fn run_shred_paths(_args: &[OsString], p: &Parsed) -> i32 {
+    let cfg = ShredConfig {
+        method: p.method,
+        schedule_reboot: p.reboot,
+        verify: p.verify,
+        force_multipass: p.force_multipass,
+        force_zerofill: p.force_zerofill,
+    };
+    if p.paths.is_empty() {
+        eprintln!("no target paths given");
+        return 2;
+    }
+    run_shred_core(&p.paths, &cfg, p.force, p.threads)
+}
+
+fn run_shred_bin(p: &Parsed) -> i32 {
+    let cfg = ShredConfig {
+        method: p.method,
+        schedule_reboot: p.reboot,
+        verify: p.verify,
+        force_multipass: p.force_multipass,
+        force_zerofill: p.force_zerofill,
+    };
+    let bins = recycle_bin_targets();
+    if bins.is_empty() {
+        println!("No recycle-bin stores found.");
+        return 0;
+    }
+    println!(
+        "Secure empty: shredding {} recycle-bin store(s) (all users)",
+        bins.len()
+    );
+    if !p.force && !confirm("Proceed?") {
+        println!("Aborted.");
+        return 0;
+    }
+    run_shred_core(&bins, &cfg, true, p.threads)
+}
+
+fn run_shred_core(
+    targets: &[PathBuf],
+    cfg: &ShredConfig,
+    force: bool,
+    threads: Option<usize>,
+) -> i32 {
+    // Route $Recycle.Bin targets through a full bin sweep.
+    let mut routed: Option<Vec<PathBuf>> = None;
+    let mut plain: Vec<PathBuf> = Vec::new();
+    for t in targets {
+        if is_recycle_bin_target(t) {
+            println!(
+                "recycle-bin target: {} — routing to a secure empty of every bin",
+                t.display()
+            );
+            routed = Some(recycle_bin_targets());
+        } else if is_protected_shell_target(t) {
+            println!("  skip (protected shell target): {}", t.display());
+        } else {
+            plain.push(t.clone());
+        }
+    }
+    let dir_targets: Vec<PathBuf> = plain
+        .iter()
+        .filter(|t| t.is_dir())
+        .cloned()
+        .collect();
+    let mut all: Vec<PathBuf> = plain;
+    if let Some(b) = routed {
+        for x in b {
+            if !all.contains(&x) {
+                all.push(x);
+            }
+        }
+    }
+
+    let files = collect_files(&all);
+    if files.is_empty() {
+        println!("No files found.");
+        return 0;
+    }
+
+    // Drive-aware plan: detect the target volume once (cached per letter).
+    let drive = storage_info::for_path(&files[0]);
+    let eff_passes = if drive.kind == DriveKind::Ssd && !cfg.force_multipass {
+        1
+    } else {
+        cfg.method.passes().len()
+    };
+    let logical = shred::logical_total(&files, eff_passes);
+    println!(
+        "{} file(s), {} logical ({} pass × {}), method: {}",
+        files.len(),
+        shred::fmt_bytes(logical),
+        cfg.method.label(),
+        eff_passes,
+        cfg.method.label(),
+    );
+    print_drive_line(&drive);
+    print_ssd_disclaimer();
+
+    if !force {
+        if !confirm("\nShred all of the above permanently?") {
+            println!("Aborted.");
+            return 0;
+        }
+    }
+
+    let job = start_shred_job(files, dir_targets, cfg.clone(), threads);
+    drain_shred(job, cfg.method.label())
+}
+
+/// Protected shells: empty args, bare drive roots, the user's Desktop, the
+/// Start Menu Programs folder, and `shell:` namespaces.
+fn is_protected_shell_target(p: &Path) -> bool {
+    let s = p.to_string_lossy().to_lowercase();
+    if p.as_os_str().is_empty() || s.contains("$recycle.bin") || s.starts_with("shell:") {
+        return true;
+    }
+    let comps: Vec<&str> = s.split(['/', '\\']).filter(|c| !c.is_empty()).collect();
+    if comps.len() <= 1 {
+        return true; // bare drive root like C:\
+    }
+    // Desktop and Start Menu Programs.
+    let desktop = std::env::var("USERPROFILE")
+        .map(|u| u.to_lowercase())
+        .unwrap_or_default();
+    let public = std::env::var("PUBLIC")
+        .map(|u| u.to_lowercase())
+        .unwrap_or_default();
+    if !desktop.is_empty() && s == format!("{desktop}\\desktop") {
+        return true;
+    }
+    if !public.is_empty() && s == format!("{public}\\desktop") {
+        return true;
+    }
+    if s.ends_with("\\microsoft\\windows\\start menu\\programs") {
+        return true;
+    }
+    false
+}
+
+fn run_wipe_free(p: &Parsed) -> i32 {
+    let root = match p.paths.first() {
+        Some(r) => r.clone(),
+        None => {
+            eprintln!("wipe-free: no path given");
+            return 2;
+        }
+    };
+    let cfg = ShredConfig {
+        method: p.method,
+        schedule_reboot: p.reboot,
+        verify: p.verify,
+        force_multipass: p.force_multipass,
+        force_zerofill: p.force_zerofill,
+    };
+    println!("Free-space wipe: {} — method {}", root.display(), cfg.method.label());
+    let drive = storage_info::for_path(&root);
+    match (drive.kind, drive.trim) {
+        (DriveKind::Ssd, true) if !p.force_zerofill => println!(
+            "  drive {}: SSD + TRIM → volume DSM retrim (DeviceDsmAction_Trim), no temp files",
+            drive.letter as char
+        ),
+        (DriveKind::Ssd, false) | (DriveKind::Ssd, true) => println!(
+            "  drive {}: SSD{} → zero-fill temp files",
+            drive.letter as char,
+            if drive.trim { " (TRIM bypassed by --force-zerofill)" } else { " without TRIM" }
+        ),
+        _ => {}
+    }
+    print_ssd_disclaimer();
+    if !p.force && !confirm("\nWipe free space on this volume?") {
+        println!("Aborted.");
+        return 0;
+    }
+    let job = start_free_space_job(root, cfg);
+    drain_shred(job, "free space")
+}
+
+// ---------------------------------------------------------------------------
+// Entry
+// ---------------------------------------------------------------------------
+
+pub fn run(args: &[OsString]) -> i32 {
+    // Version short-circuits everything else.
+    if args.iter().any(|a| {
+        matches!(
+            a.to_string_lossy().to_lowercase().as_ref(),
+            "-v" | "-V" | "--version"
+        )
+    }) {
+        println!("shredwin {VERSION}");
+        return 0;
+    }
+    let p = parse(args);
+    match p.cmd {
+        Cmd::Help => {
+            print_help();
+            0
+        }
+        Cmd::Paths | Cmd::Shred => run_shred_paths(args, &p),
+        Cmd::ShredBin => run_shred_bin(&p),
+        Cmd::WipeFree => run_wipe_free(&p),
+        Cmd::InstallMenu => match menu::install_context_menu() {
+            Ok(()) => {
+                menu::set_menu_pref_installed(true);
+                println!("Installed: right-click any file or folder -> \"Shred Permanently\"");
+                0
+            }
+            Err(e) => {
+                eprintln!("install failed: {e}");
+                1
+            }
+        },
+        Cmd::UninstallMenu => match menu::uninstall_context_menu() {
+            Ok(()) => {
+                menu::set_menu_pref_installed(false);
+                println!("Removed ShredWin context-menu entries.");
+                0
+            }
+            Err(e) => {
+                eprintln!("uninstall failed: {e}");
+                1
+            }
+        },
+    }
+}

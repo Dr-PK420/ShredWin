@@ -1,0 +1,7 @@
+/target
+*.log
+/pkg/ShredWin.msix
+/pkg/shredwin.exe
+/pkg/shredwin.pfx
+/pkg/pack_mapping.txt
+/pkg/smoke/

@@ -1,0 +1,4 @@
+# Static CRT (/MT): the release exe carries its own runtime, so it runs on
+# any stock Windows 10/11 without a Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
